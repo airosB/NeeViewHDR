@@ -1,4 +1,6 @@
 using NeeView.Properties;
+using System;
+using System.Diagnostics;
 using System.Windows.Data;
 
 namespace NeeView
@@ -40,9 +42,34 @@ namespace NeeView
             var state = CommandElementTools.GetState(e, Config.Current.Image.Standard.IsHdrDisplayEnabled);
             Config.Current.Image.Standard.IsHdrDisplayEnabled = state;
 
-            if (!state)
+            try
             {
+                // Clear all HDR synthesis caches on every toggle to avoid stale SDR/HDR mixes.
                 UltraHdrImageProcessor.ClearCaches();
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"HDR toggle maintenance error (ClearCaches): {ex.Message}");
+            }
+
+            try
+            {
+                // Unload all mapped ViewSources so stale image data does not survive on
+                // non-visible pages and appear when navigating back.
+                PageFrameBoxPresenter.Current.ValidPageFrameBox?.ViewSourceMap.UnloadAll();
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"HDR toggle maintenance error (UnloadAll): {ex.Message}");
+            }
+
+            try
+            {
+                Book.Default?.BookMemoryService.CleanupDeep();
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"HDR toggle maintenance error (CleanupDeep): {ex.Message}");
             }
         }
     }

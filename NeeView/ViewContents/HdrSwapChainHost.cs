@@ -1,11 +1,14 @@
 using System;
 using System.Buffers;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Vortice.D3DCompiler;
 using Vortice.Direct3D;
@@ -16,6 +19,18 @@ using static Vortice.Direct3D11.D3D11;
 
 namespace NeeView
 {
+    internal sealed class HdrFramePresentedEventArgs : EventArgs
+    {
+        public HdrFramePresentedEventArgs(BitmapSource bitmap, long requestId)
+        {
+            Bitmap = bitmap;
+            RequestId = requestId;
+        }
+
+        public BitmapSource Bitmap { get; }
+        public long RequestId { get; }
+    }
+
     /// <summary>
     /// 実験用: DXGI スワップチェーンで HDR 向け浮動小数点画像を提示するホスト。
     /// </summary>
@@ -31,7 +46,11 @@ namespace NeeView
 
         private static readonly bool EnableExperimentalShaderPath = IsShaderPathEnabled();
         private const int ParallelConvertThreshold = 512 * 512 * 4;
+        private const int MaxPrewarmedHalfBuffers = 3;
         private static readonly object _sharedDeviceLock = new();
+        private static readonly object _prewarmLock = new();
+        private static readonly ConditionalWeakTable<BitmapSource, HalfBufferCache> _prewarmedHalfBuffers = new();
+        private static readonly Queue<WeakReference<BitmapSource>> _prewarmOrder = new();
         private static ID3D11Device? _sharedDevice;
         private static ID3D11DeviceContext? _sharedContext;
         private static int _sharedDeviceRefCount;
@@ -60,8 +79,50 @@ namespace NeeView
         private bool? _swapChainHdrPreference;
         private bool _hasPresentedFrame;
         private bool _disposed;
+        private long _nextRequestId;
+        private long _currentRequestId;
 
         public event EventHandler? FirstFramePresented;
+        public event EventHandler<HdrFramePresentedEventArgs>? FramePresented;
+
+        private sealed class HalfBufferCache
+        {
+            public HalfBufferCache(Half[] data, uint rowPitch, int width, int height)
+            {
+                Data = data;
+                RowPitch = rowPitch;
+                Width = width;
+                Height = height;
+            }
+
+            public Half[] Data { get; }
+            public uint RowPitch { get; }
+            public int Width { get; }
+            public int Height { get; }
+        }
+
+        internal static void PrewarmSource(BitmapSource bitmap)
+        {
+            if (bitmap.Format != PixelFormats.Rgba128Float)
+            {
+                return;
+            }
+
+            if (TryGetPrewarmedHalfBuffer(bitmap, out _))
+            {
+                return;
+            }
+
+            try
+            {
+                var (halfData, rowPitch) = CreateHalfBuffer(bitmap);
+                SetPrewarmedHalfBuffer(bitmap, new HalfBufferCache(halfData, rowPitch, bitmap.PixelWidth, bitmap.PixelHeight));
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"HDR: PrewarmSource failed. {ex.Message}");
+            }
+        }
 
         private static bool IsShaderPathEnabled()
         {
@@ -116,20 +177,29 @@ namespace NeeView
             _source = null;
         }
 
-        public void PresentBitmap(BitmapSource bitmap, Int32Rect? sourceRect = null, bool preferHdrPresentation = true)
+        public long PresentBitmap(BitmapSource bitmap, Int32Rect? sourceRect = null, bool preferHdrPresentation = true)
         {
             _currentBitmap = bitmap;
             _currentSourceRect = sourceRect;
             _preferHdrPresentation = preferHdrPresentation;
+            _currentRequestId = unchecked(++_nextRequestId);
 
             if (_disposed || _source is null || _device is null || _context is null)
             {
                 Trace.WriteLine($"HDRDBG: PresentBitmap skipped disposed={_disposed}, sourceNull={_source is null}, deviceNull={_device is null}, contextNull={_context is null}");
-                return;
+                return _currentRequestId;
             }
 
             Trace.WriteLine($"HDRDBG: PresentBitmap request size={bitmap.PixelWidth}x{bitmap.PixelHeight}, format={bitmap.Format}, sourceRect={sourceRect?.ToString() ?? "null"}, preferHdr={_preferHdrPresentation}");
-            PresentCurrentBitmap();
+            try
+            {
+                PresentCurrentBitmap();
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"HDR: PresentBitmap failed. {ex.Message}");
+            }
+            return _currentRequestId;
         }
 
         protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
@@ -150,69 +220,107 @@ namespace NeeView
 
         private void PresentCurrentBitmap()
         {
-            var bitmap = _currentBitmap;
-            if (bitmap is null || _source is null || _device is null || _context is null)
+            try
             {
-                Trace.WriteLine($"HDRDBG: PresentCurrentBitmap skipped bitmapNull={bitmap is null}, sourceNull={_source is null}, deviceNull={_device is null}, contextNull={_context is null}");
-                return;
-            }
-
-            if (bitmap.PixelWidth <= 0 || bitmap.PixelHeight <= 0)
-            {
-                return;
-            }
-
-            EnsureSourceTexture(bitmap);
-            if (_sourceTexture is null)
-            {
-                return;
-            }
-
-            var sourceRect = NormalizeSourceRect(_currentSourceRect, bitmap.PixelWidth, bitmap.PixelHeight);
-            var presentWidth = sourceRect?.Width ?? bitmap.PixelWidth;
-            var presentHeight = sourceRect?.Height ?? bitmap.PixelHeight;
-
-            EnsureSwapChain(presentWidth, presentHeight);
-            if (_swapChain is null)
-            {
-                Trace.WriteLine("HDRDBG: PresentCurrentBitmap aborted because swapchain is null after EnsureSwapChain.");
-                return;
-            }
-
-            using var backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
-            if (_isShaderPipelineAvailable && TryRenderWithShader(backBuffer, sourceRect, bitmap.PixelWidth, bitmap.PixelHeight, presentWidth, presentHeight))
-            {
-                // Shader path rendered.
-            }
-            else
-            {
-                if (sourceRect.HasValue)
+                var bitmap = _currentBitmap;
+                if (bitmap is null || _source is null || _device is null || _context is null)
                 {
-                    var rect = sourceRect.Value;
-                    var box = new Box(rect.X, rect.Y, 0, rect.X + rect.Width, rect.Y + rect.Height, 1);
-                    _context.CopySubresourceRegion(backBuffer, 0, 0, 0, 0, _sourceTexture, 0, box);
+                    Trace.WriteLine($"HDRDBG: PresentCurrentBitmap skipped bitmapNull={bitmap is null}, sourceNull={_source is null}, deviceNull={_device is null}, contextNull={_context is null}");
+                    return;
+                }
+
+                if (bitmap.PixelWidth <= 0 || bitmap.PixelHeight <= 0)
+                {
+                    return;
+                }
+
+                EnsureSourceTexture(bitmap);
+                if (_sourceTexture is null)
+                {
+                    return;
+                }
+
+                var sourceRect = NormalizeSourceRect(_currentSourceRect, bitmap.PixelWidth, bitmap.PixelHeight);
+                var presentWidth = sourceRect?.Width ?? bitmap.PixelWidth;
+                var presentHeight = sourceRect?.Height ?? bitmap.PixelHeight;
+                var swapChainSize = GetPreferredSwapChainSize(presentWidth, presentHeight);
+
+                EnsureSwapChain(swapChainSize.Width, swapChainSize.Height);
+                if (_swapChain is null)
+                {
+                    Trace.WriteLine("HDRDBG: PresentCurrentBitmap aborted because swapchain is null after EnsureSwapChain.");
+                    return;
+                }
+
+                using var backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
+                var backBufferDesc = backBuffer.Description;
+                var outputWidth = (int)backBufferDesc.Width;
+                var outputHeight = (int)backBufferDesc.Height;
+
+                if (_isShaderPipelineAvailable && TryRenderWithShader(backBuffer, sourceRect, bitmap.PixelWidth, bitmap.PixelHeight, outputWidth, outputHeight))
+                {
+                    // Shader path rendered.
                 }
                 else
                 {
-                    _context.CopyResource(backBuffer, _sourceTexture);
+                    if (sourceRect.HasValue)
+                    {
+                        var rect = sourceRect.Value;
+                        var box = new Box(rect.X, rect.Y, 0, rect.X + rect.Width, rect.Y + rect.Height, 1);
+                        _context.CopySubresourceRegion(backBuffer, 0, 0, 0, 0, _sourceTexture, 0, box);
+                    }
+                    else
+                    {
+                        _context.CopyResource(backBuffer, _sourceTexture);
+                    }
                 }
+
+                _swapChain.Present(1, PresentFlags.None);
+                FramePresented?.Invoke(this, new HdrFramePresentedEventArgs(bitmap, _currentRequestId));
+                if (!_hasPresentedFrame)
+                {
+                    var isReadyToShow = IsReadyToShowFirstFrame();
+                    if (isReadyToShow)
+                    {
+                        _hasPresentedFrame = true;
+                        Trace.WriteLine($"HDRDBG: FirstFramePresented result={_lastColorSpaceApplyResult}, preferHdr={_preferHdrPresentation}");
+                        FirstFramePresented?.Invoke(this, EventArgs.Empty);
+                    }
+                    else
+                    {
+                        Trace.WriteLine($"HDRDBG: FirstFramePresented deferred result={_lastColorSpaceApplyResult}, preferHdr={_preferHdrPresentation}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"HDR: PresentCurrentBitmap failed. {ex.Message}");
+            }
+        }
+
+        private (int Width, int Height) GetPreferredSwapChainSize(int fallbackWidth, int fallbackHeight)
+        {
+            if (!_isShaderPipelineAvailable)
+            {
+                return (fallbackWidth, fallbackHeight);
             }
 
-            _swapChain.Present(1, PresentFlags.None);
-            if (!_hasPresentedFrame)
+            if (_source?.CompositionTarget is null)
             {
-                var isReadyToShow = IsReadyToShowFirstFrame();
-                if (isReadyToShow)
-                {
-                    _hasPresentedFrame = true;
-                    Trace.WriteLine($"HDRDBG: FirstFramePresented result={_lastColorSpaceApplyResult}, preferHdr={_preferHdrPresentation}");
-                    FirstFramePresented?.Invoke(this, EventArgs.Empty);
-                }
-                else
-                {
-                    Trace.WriteLine($"HDRDBG: FirstFramePresented deferred result={_lastColorSpaceApplyResult}, preferHdr={_preferHdrPresentation}");
-                }
+                return (fallbackWidth, fallbackHeight);
             }
+
+            if (ActualWidth <= 0.0 || ActualHeight <= 0.0)
+            {
+                return (fallbackWidth, fallbackHeight);
+            }
+
+            var transform = _source.CompositionTarget.TransformToDevice;
+            var point = transform.Transform(new System.Windows.Point(ActualWidth, ActualHeight));
+            var width = Math.Max(1, (int)Math.Ceiling(point.X));
+            var height = Math.Max(1, (int)Math.Ceiling(point.Y));
+
+            return (width, height);
         }
 
         private bool IsReadyToShowFirstFrame()
@@ -453,6 +561,76 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             return new Int32Rect(x, y, width, height);
         }
 
+        private static bool TryGetPrewarmedHalfBuffer(BitmapSource bitmap, out HalfBufferCache? cache)
+        {
+            lock (_prewarmLock)
+            {
+                if (_prewarmedHalfBuffers.TryGetValue(bitmap, out cache)
+                    && cache.Width == bitmap.PixelWidth
+                    && cache.Height == bitmap.PixelHeight)
+                {
+                    return true;
+                }
+
+                cache = null;
+                return false;
+            }
+        }
+
+        private static void SetPrewarmedHalfBuffer(BitmapSource bitmap, HalfBufferCache cache)
+        {
+            lock (_prewarmLock)
+            {
+                _prewarmedHalfBuffers.Remove(bitmap);
+                _prewarmedHalfBuffers.Add(bitmap, cache);
+                _prewarmOrder.Enqueue(new WeakReference<BitmapSource>(bitmap));
+
+                while (_prewarmOrder.Count > MaxPrewarmedHalfBuffers)
+                {
+                    var oldest = _prewarmOrder.Dequeue();
+                    if (oldest.TryGetTarget(out var oldBitmap))
+                    {
+                        _prewarmedHalfBuffers.Remove(oldBitmap);
+                    }
+                }
+            }
+        }
+
+        private static (Half[] Data, uint RowPitch) CreateHalfBuffer(BitmapSource source)
+        {
+            var pixelCount = source.PixelWidth * source.PixelHeight;
+            var componentCount = pixelCount * 4;
+            var sourceData = ArrayPool<float>.Shared.Rent(componentCount);
+            var halfData = new Half[componentCount];
+
+            try
+            {
+                source.CopyPixels(sourceData, source.PixelWidth * sizeof(float) * 4, 0);
+
+                if (componentCount >= ParallelConvertThreshold)
+                {
+                    Parallel.For(0, componentCount, i =>
+                    {
+                        halfData[i] = (Half)sourceData[i];
+                    });
+                }
+                else
+                {
+                    for (int i = 0; i < componentCount; i++)
+                    {
+                        halfData[i] = (Half)sourceData[i];
+                    }
+                }
+
+                var rowPitch = checked((uint)(source.PixelWidth * sizeof(ushort) * 4));
+                return (halfData, rowPitch);
+            }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(sourceData, clearArray: false);
+            }
+        }
+
         private void EnsureSourceTexture(BitmapSource bitmap)
         {
             if (_device is null)
@@ -474,28 +652,22 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 ? bitmap
                 : new FormatConvertedBitmap(bitmap, System.Windows.Media.PixelFormats.Rgba128Float, null, 0);
 
-            var pixelCount = source.PixelWidth * source.PixelHeight;
-            var componentCount = pixelCount * 4;
-            var sourceData = ArrayPool<float>.Shared.Rent(componentCount);
-            var halfData = ArrayPool<Half>.Shared.Rent(componentCount);
-            source.CopyPixels(sourceData, source.PixelWidth * sizeof(float) * 4, 0);
-
-            if (componentCount >= ParallelConvertThreshold)
+            Half[] halfData;
+            uint rowPitch;
+            if (ReferenceEquals(source, bitmap) && TryGetPrewarmedHalfBuffer(bitmap, out var prewarmed) && prewarmed is not null)
             {
-                Parallel.For(0, componentCount, i =>
-                {
-                    halfData[i] = (Half)sourceData[i];
-                });
+                halfData = prewarmed.Data;
+                rowPitch = prewarmed.RowPitch;
             }
             else
             {
-                for (int i = 0; i < componentCount; i++)
+                (halfData, rowPitch) = CreateHalfBuffer(source);
+                if (ReferenceEquals(source, bitmap))
                 {
-                    halfData[i] = (Half)sourceData[i];
+                    SetPrewarmedHalfBuffer(bitmap, new HalfBufferCache(halfData, rowPitch, source.PixelWidth, source.PixelHeight));
                 }
             }
 
-            var rowPitch = checked((uint)(source.PixelWidth * sizeof(ushort) * 4));
             var desc = new Texture2DDescription()
             {
                 Width = checked((uint)source.PixelWidth),
@@ -521,8 +693,6 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             finally
             {
                 handle.Free();
-                ArrayPool<float>.Shared.Return(sourceData, clearArray: false);
-                ArrayPool<Half>.Shared.Return(halfData, clearArray: false);
             }
         }
 
@@ -539,19 +709,29 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             if (_swapChain is not null)
             {
                 var desc = _swapChain.Description1;
-                if (desc.Width == (uint)width && desc.Height == (uint)height && desc.Format == desiredFormat)
+                if (desc.Format == desiredFormat)
                 {
-                    if (_swapChainHdrPreference != _preferHdrPresentation)
+                    if (_isShaderPipelineAvailable && desc.Width >= (uint)width && desc.Height >= (uint)height)
                     {
-                        Trace.WriteLine($"HDRDBG: Reuse swapchain and update colorspace. preferHdr={_preferHdrPresentation}");
-                        _lastColorSpaceApplyResult = TrySetColorSpace(_swapChain);
-                        _swapChainHdrPreference = _preferHdrPresentation;
+                        if (_swapChainHdrPreference != _preferHdrPresentation)
+                        {
+                            Trace.WriteLine($"HDRDBG: Reuse swapchain and update colorspace. preferHdr={_preferHdrPresentation}");
+                            _lastColorSpaceApplyResult = TrySetColorSpace(_swapChain);
+                            _swapChainHdrPreference = _preferHdrPresentation;
+                        }
+                        else
+                        {
+                            Trace.WriteLine($"HDRDBG: Reuse swapchain (no-shrink) format={desc.Format}, current={desc.Width}x{desc.Height}, requested={width}x{height}");
+                        }
+
+                        return;
                     }
-                    else
+
+                    if (desc.Width == (uint)width && desc.Height == (uint)height)
                     {
                         Trace.WriteLine($"HDRDBG: Reuse swapchain format={desc.Format}, size={desc.Width}x{desc.Height}");
+                        return;
                     }
-                    return;
                 }
 
                 Trace.WriteLine($"HDRDBG: Recreate swapchain old={desc.Format}:{desc.Width}x{desc.Height} -> new={desiredFormat}:{width}x{height}");

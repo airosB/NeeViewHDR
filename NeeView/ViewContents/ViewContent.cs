@@ -11,6 +11,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace NeeView
 {
@@ -320,6 +321,15 @@ namespace NeeView
                 {
                     case DataState.None:
                         LocalDebug.WriteLine($"CreateContent.Ready: {ArchiveEntry}");
+                        if (_strategy is ImageViewContentStrategy
+                            && ImageSource is BitmapSource previousBitmap
+                            && previousBitmap.Format == PixelFormats.Rgba128Float
+                            && Content is FrameworkElement previousContent)
+                        {
+                            Trace.WriteLine("HDRDBG: Keep previous HDR frame while next source is loading.");
+                            return new ViewContentData(previousContent, ViewContentState.Loading);
+                        }
+
                         bool isBlackBackground = this.Page.Content is MediaPageContent;
                         return new ViewContentData(ViewContentTools.CreateLoadingContent(Element, isBlackBackground, !_context.IsReadyToPageMove), ViewContentState.Loading);
 

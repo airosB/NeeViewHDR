@@ -86,7 +86,10 @@ namespace NeeView.PageFrames
     /// </summary>
     public partial class PageFrameContainerCollection : IEnumerable<PageFrameContainer>, IDisposable
     {
+        private const int MaxRecycledContainers = 6;
+
         private readonly LinkedList<PageFrameContainer> _containers = new();
+        private readonly Queue<PageFrameContainer> _recycledContainers = new();
         private readonly PageFrameContext _context;
         private readonly PageFrameFactory _frameFactory;
         private readonly PageFrameContainerFactory _containerFactory;
@@ -142,6 +145,11 @@ namespace NeeView.PageFrames
                     foreach (var container in _containers)
                     {
                         container.Dispose();
+                    }
+
+                    while (_recycledContainers.Count > 0)
+                    {
+                        _recycledContainers.Dequeue().Dispose();
                     }
                 }
                 _disposedValue = true;
@@ -325,8 +333,21 @@ namespace NeeView.PageFrames
             // 対応するコンテナが存在するときにはエラー
             if (node is not null) throw new ArgumentException("The target container already exists.");
 
-            var container = _containerFactory.Create(frame, nextPage);
+            var container = AcquireContainer(frame, nextPage);
             return new LinkedListNode<PageFrameContainer>(container);
+        }
+
+        private PageFrameContainer AcquireContainer(PageFrame frame, Page? nextPage)
+        {
+            if (_recycledContainers.Count > 0)
+            {
+                var recycled = _recycledContainers.Dequeue();
+                Trace.WriteLine($"HDRDBG: Reuse recycled container range={frame.FrameRange}, poolRemaining={_recycledContainers.Count}");
+                _containerFactory.Update(recycled, frame, nextPage);
+                return recycled;
+            }
+
+            return _containerFactory.Create(frame, nextPage);
         }
 
         private void RegisterContainerNode(LinkedListNode<PageFrameContainer> node)
@@ -548,7 +569,18 @@ namespace NeeView.PageFrames
             node.Value.TransformChanged -= Container_TransformChanged;
             node.Value.ContentSizeChanged -= Container_ContentSizeChanged;
             node.Value.ContainerLayoutChanged -= Container_ContainerLayoutChanged;
-            node.Value.Dispose();
+
+            if (node.Value.Content is PageFrameContent && _recycledContainers.Count < MaxRecycledContainers)
+            {
+                node.Value.PrepareForRecycle();
+                _recycledContainers.Enqueue(node.Value);
+                Trace.WriteLine($"HDRDBG: Recycle container queued range={node.Value.FrameRange}, pool={_recycledContainers.Count}");
+            }
+            else
+            {
+                node.Value.Dispose();
+            }
+
             CollectionChanged?.Invoke(this, new PageFrameContainerCollectionChangedEventArgs(PageFrameContainerCollectionChangedEventAction.Remove, node));
         }
 

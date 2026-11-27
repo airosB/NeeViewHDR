@@ -73,6 +73,19 @@ namespace NeeView
             }
         }
 
+        public void UnloadAll()
+        {
+            if (_disposedValue) return;
+
+            lock (_lock)
+            {
+                foreach (var viewSource in _map.Values)
+                {
+                    viewSource.Unload();
+                }
+            }
+        }
+
         protected virtual void Dispose(bool disposing)
         {
             if (!_disposedValue)

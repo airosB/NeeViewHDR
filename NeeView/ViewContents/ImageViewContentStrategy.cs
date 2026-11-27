@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
@@ -19,6 +20,7 @@ namespace NeeView
         private bool _disposedValue;
         private BitmapScalingMode? _scalingMode;
         private readonly System.Threading.Lock _lock = new();
+        private Grid? _hdrTransitionOverlayRoot;
 
         public ImageViewContentStrategy(ViewContent viewContent)
         {
@@ -51,6 +53,17 @@ namespace NeeView
             {
                 if (disposing)
                 {
+                    if (_hdrTransitionOverlayRoot is not null)
+                    {
+                        foreach (var child in _hdrTransitionOverlayRoot.Children)
+                        {
+                            if (child is ImageContentControl imageControl)
+                            {
+                                imageControl.Dispose();
+                            }
+                        }
+                        _hdrTransitionOverlayRoot.Children.Clear();
+                    }
                     _imageControl?.Dispose();
                 }
                 _disposedValue = true;
@@ -92,22 +105,11 @@ namespace NeeView
                     $"useTrueHdrSwapChain={useTrueHdrSwapChain}, hdrToggle={Config.Current.Image.Standard.IsHdrDisplayEnabled}, " +
                     $"viewbox={viewbox}");
 
-                if (_imageControl is HdrSwapChainImageContentControl
-                    && !Config.Current.Image.Standard.IsHdrDisplayEnabled
-                    && inputBitmap is not null
-                    && inputBitmap.Format == PixelFormats.Rgba128Float)
-                {
-                    // Skip transitional SDR-clipped frame while waiting for reload without gain map.
-                    Trace.WriteLine(
-                        $"HDRDBG: Skip transitional frame. Keep HDR control id={RuntimeHelpers.GetHashCode(_imageControl)}, " +
-                        $"incoming={inputBitmap.Format}, size={inputBitmap.PixelWidth}x{inputBitmap.PixelHeight}");
-                    return _imageControl;
-                }
-
                 if (_imageControl is HdrSwapChainImageContentControl existingHdrControl
+                    && useTrueHdrSwapChain
                     && presentationImageSource is BitmapSource nextBitmap)
                 {
-                    var reuseReason = useTrueHdrSwapChain ? "true-hdr" : "sdr-on-existing-hdr-host";
+                    var reuseReason = "true-hdr";
                     Trace.WriteLine(
                         $"HDRDBG: Reuse HDR control({reuseReason}) id={RuntimeHelpers.GetHashCode(existingHdrControl)}, " +
                         $"bitmap={nextBitmap.PixelWidth}x{nextBitmap.PixelHeight}, format={nextBitmap.Format}");
@@ -136,10 +138,27 @@ namespace NeeView
                 Trace.WriteLine($"HDRDBG: New control={_imageControl.GetType().Name}, id={RuntimeHelpers.GetHashCode(_imageControl)}");
                 _imageControl.ScalingMode = ScalingMode;
 
+                if (useTrueHdrSwapChain
+                    && oldControl is HdrSwapChainImageContentControl previousHdrControl
+                    && _imageControl is HdrSwapChainImageContentControl nextHdrControl
+                    && !ReferenceEquals(oldControl, _imageControl))
+                {
+                    Trace.WriteLine($"HDRDBG: HDR transition overlay previous={RuntimeHelpers.GetHashCode(previousHdrControl)} next={RuntimeHelpers.GetHashCode(nextHdrControl)}");
+                    return CreateHdrTransitionOverlay(previousHdrControl, nextHdrControl);
+                }
+
                 if (oldControl is not null && !ReferenceEquals(oldControl, _imageControl))
                 {
-                    Trace.WriteLine($"HDRDBG: Schedule async dispose old control={oldControl.GetType().Name}, id={RuntimeHelpers.GetHashCode(oldControl)}");
-                    AppDispatcher.BeginInvoke(oldControl.Dispose);
+                    if (oldControl is HdrSwapChainImageContentControl)
+                    {
+                        Trace.WriteLine($"HDRDBG: Dispose old HDR control immediately id={RuntimeHelpers.GetHashCode(oldControl)}");
+                        oldControl.Dispose();
+                    }
+                    else
+                    {
+                        Trace.WriteLine($"HDRDBG: Schedule async dispose old control={oldControl.GetType().Name}, id={RuntimeHelpers.GetHashCode(oldControl)}");
+                        AppDispatcher.BeginInvoke(oldControl.Dispose);
+                    }
                 }
 
                 return _imageControl;
@@ -148,25 +167,35 @@ namespace NeeView
 
         private static ImageSource GetSafePresentationImageSource(ImageSource source, bool useTrueHdrSwapChain)
         {
-            if (useTrueHdrSwapChain)
-            {
-                return source;
-            }
+            return source;
+        }
 
-            if (source is not BitmapSource bitmapSource)
-            {
-                return source;
-            }
+        private FrameworkElement CreateHdrTransitionOverlay(HdrSwapChainImageContentControl previousControl, HdrSwapChainImageContentControl nextControl)
+        {
+            _hdrTransitionOverlayRoot ??= new Grid();
+            _hdrTransitionOverlayRoot.Children.Clear();
+            _hdrTransitionOverlayRoot.Children.Add(previousControl);
+            _hdrTransitionOverlayRoot.Children.Add(nextControl);
+            nextControl.Opacity = 0.0;
 
-            if (bitmapSource.Format != PixelFormats.Rgba128Float)
+            EventHandler? readyHandler = null;
+            readyHandler = (_, _) =>
             {
-                return source;
-            }
+                nextControl.ReadyForDisplay -= readyHandler;
+                nextControl.Opacity = 1.0;
 
-            Trace.WriteLine("HDR: AdvancedColor disabled. Convert Rgba128Float source to SDR Bgra32 for safe presentation.");
-            var sdrBitmap = new FormatConvertedBitmap(bitmapSource, PixelFormats.Bgra32, null, 0);
-            sdrBitmap.Freeze();
-            return sdrBitmap;
+                if (_hdrTransitionOverlayRoot is not null)
+                {
+                    _hdrTransitionOverlayRoot.Children.Clear();
+                    _hdrTransitionOverlayRoot.Children.Add(nextControl);
+                }
+
+                Trace.WriteLine($"HDRDBG: HDR transition committed next={RuntimeHelpers.GetHashCode(nextControl)}");
+                AppDispatcher.BeginInvoke(previousControl.Dispose);
+            };
+            nextControl.ReadyForDisplay += readyHandler;
+
+            return _hdrTransitionOverlayRoot;
         }
 
         private static bool ShouldUseTrueHdrSwapChain(ImageSource imageSource)
@@ -176,17 +205,13 @@ namespace NeeView
                 return false;
             }
 
+            // Keep SDR sources on the legacy path even when HDR toggle is ON.
             if (bitmapSource.Format != PixelFormats.Rgba128Float)
             {
                 return false;
             }
 
             if (!Config.Current.Image.Standard.IsHdrDisplayEnabled)
-            {
-                return false;
-            }
-
-            if (!HdrDisplayEnvironment.GetCurrentProfile().IsAdvancedColorEnabled)
             {
                 return false;
             }

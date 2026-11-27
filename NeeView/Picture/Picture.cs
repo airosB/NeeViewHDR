@@ -75,10 +75,12 @@ namespace NeeView
         private static int GetEnvironmentHashCode()
         {
             var displayProfile = HdrDisplayEnvironment.GetCurrentProfile();
-            var isHdrDisplayActive = Config.Current.Image.Standard.IsHdrDisplayEnabled && displayProfile.IsAdvancedColorEnabled;
+            var isHdrDisplayRequested = Config.Current.Image.Standard.IsHdrDisplayEnabled;
+            var isHdrDisplayActive = isHdrDisplayRequested && displayProfile.IsAdvancedColorEnabled;
             return HashCode.Combine(
                 Config.Current.ImageResizeFilter.GetEnvironmentHashCode(),
                 Config.Current.ImageCustomSize.GetEnvironmentHashCode(),
+                isHdrDisplayRequested,
                 isHdrDisplayActive,
                 displayProfile.IsAdvancedColorEnabled,
                 displayProfile.BitsPerColorChannel);
@@ -148,6 +150,14 @@ namespace NeeView
 
             var image = await CreateImageSourceAsync(data, sizeSource.Size, sizeSource.IsKeepAspectRatio, token);
             if (image == null)
+            {
+                return false;
+            }
+
+            // Environment (HDR toggle / display profile) may change while loading.
+            // Discard stale results so old SDR/HDR state does not overwrite current view.
+            var latestSizeSource = CreateSizeSource(size);
+            if (latestSizeSource is null || latestSizeSource != sizeSource)
             {
                 return false;
             }

@@ -18,6 +18,7 @@ namespace NeeView
 
         private readonly string _defaultWindowTitle;
         private string _title = "";
+        private string _debugSuffix = "";
 
         private readonly BookHub _bookHub;
         private readonly PageFrameBoxPresenter _presenter;
@@ -68,6 +69,23 @@ namespace NeeView
             private set { _title = value; OnPropertyChanged(); }
         }
 
+        public static void SetDebugSuffix(string text)
+        {
+            AppDispatcher.BeginInvoke(() => Current.SetDebugSuffixCore(text));
+        }
+
+        private void SetDebugSuffixCore(string text)
+        {
+            var next = text ?? "";
+            if (_debugSuffix == next)
+            {
+                return;
+            }
+
+            _debugSuffix = next;
+            UpdateTitle();
+        }
+
 
         private void TitleString_TitleChanged(object? sender, PropertyChangedEventArgs e)
         {
@@ -89,14 +107,15 @@ namespace NeeView
         private void UpdateTitle()
         {
             var address = _bookHub.GetCurrentBook()?.Path;
+            var baseTitle = address == null ? _defaultWindowTitle : _titleString.Title;
 
-            if (address == null)
+            if (string.IsNullOrEmpty(_debugSuffix))
             {
-                Title = _defaultWindowTitle;
+                Title = baseTitle;
             }
             else
             {
-                Title = _titleString.Title;
+                Title = $"{baseTitle} | {_debugSuffix}";
             }
         }
 
