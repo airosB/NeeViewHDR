@@ -30,7 +30,6 @@ namespace NeeView
         }
 
         private static readonly bool EnableExperimentalShaderPath = IsShaderPathEnabled();
-        private static readonly bool ForceHdrOutput = IsForceHdrOutputEnabled();
         private const int ParallelConvertThreshold = 512 * 512 * 4;
 
         private HwndSource? _source;
@@ -50,8 +49,8 @@ namespace NeeView
         private bool _isShaderPipelineAvailable;
         private bool _isShaderRenderLogged;
         private bool _useHdr10Output;
+        private bool _applySdrToneMap;
         private float _paperWhiteNits = 80.0f;
-        private float _displayMaxLuminanceNits = 1000.0f;
         private bool _disposed;
 
         private static bool IsShaderPathEnabled()
@@ -70,23 +69,6 @@ namespace NeeView
             }
 
             return true;
-        }
-
-        private static bool IsForceHdrOutputEnabled()
-        {
-            var env = System.Environment.GetEnvironmentVariable("NEEVIEW_HDR_FORCE_OUTPUT");
-            if (string.Equals(env, "1", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(env, "true", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            if (AppContext.TryGetSwitch("NeeView.HdrForceOutput", out var enabled) && enabled)
-            {
-                return true;
-            }
-
-            return false;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -109,10 +91,6 @@ namespace NeeView
             _source = new HwndSource(parameters);
             InitializeDevice();
             InitializeShaderPipeline();
-            if (ForceHdrOutput)
-            {
-                Trace.WriteLine("HDR: FORCE output mode enabled (NEEVIEW_HDR_FORCE_OUTPUT). SDR fallback is suppressed.");
-            }
             return new HandleRef(this, _source.Handle);
         }
 
@@ -236,7 +214,7 @@ namespace NeeView
                 var constants = new PixelShaderConstants()
                 {
                     UvRect = new Vector4(u0, v0, u1, v1),
-                    OutputParams = new Vector4(_useHdr10Output ? 1.0f : 0.0f, _paperWhiteNits, 0.0f, 0.0f),
+                    OutputParams = new Vector4(_useHdr10Output ? 1.0f : 0.0f, _paperWhiteNits, _applySdrToneMap ? 1.0f : 0.0f, 0.0f),
                 };
                 _context.UpdateSubresource(in constants, _pixelConstantBuffer, 0, 0, 0, null);
                 _context.PSSetConstantBuffer(0, _pixelConstantBuffer);
@@ -343,14 +321,26 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
     float2 sampleUv = lerp(uvRect.xy, uvRect.zw, uv);
     float4 sampled = inputTexture.Sample(inputSampler, sampleUv);
+    float3 linear709 = max(sampled.rgb, 0.0);
 
     if (outputParams.x > 0.5)
     {
         // Input is linear SDR-relative; map 1.0 to paper-white nits for HDR10 output.
-        float3 linear709 = max(sampled.rgb, 0.0);
         float paperWhiteNits = max(outputParams.y, 80.0);
         float3 nits2020 = Rec709ToRec2020(linear709) * paperWhiteNits;
         return float4(LinearNitsToPq(nits2020), sampled.a);
+    }
+
+    if (outputParams.z > 0.5)
+    {
+        // SDR safety path: compress highlights only when the signal exceeds SDR white.
+        float peak = max(linear709.r, max(linear709.g, linear709.b));
+        if (peak > 1.0)
+        {
+            linear709 = linear709 / (1.0 + linear709);
+        }
+
+        return float4(saturate(linear709), sampled.a);
     }
 
     return sampled;
@@ -547,10 +537,6 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 var retryResult = TrySetColorSpace(_swapChain);
                 Trace.WriteLine($"HDR: SwapChain fallback result={retryResult}");
 
-                if (ForceHdrOutput && retryResult != ColorSpaceApplyResult.Hdr10 && retryResult != ColorSpaceApplyResult.HdrScRgb)
-                {
-                    Trace.WriteLine("HDR: FORCE output mode could not establish HDR color space. Presentation may still be SDR-clipped by composition path.");
-                }
             }
         }
 
@@ -559,7 +545,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             var profile = HdrDisplayEnvironment.GetCurrentProfile();
 
             // HDR10(PQ) path requires shader conversion and works best with 10-bit UNorm back buffer.
-            if ((profile.IsAdvancedColorEnabled || ForceHdrOutput) && _isShaderPipelineAvailable)
+            if (profile.IsAdvancedColorEnabled && _isShaderPipelineAvailable)
             {
                 return Format.R10G10B10A2_UNorm;
             }
@@ -570,6 +556,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         private ColorSpaceApplyResult TrySetColorSpace(IDXGISwapChain1 swapChain)
         {
             _useHdr10Output = false;
+            _applySdrToneMap = false;
 
             try
             {
@@ -581,7 +568,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
                 var profile = HdrDisplayEnvironment.GetCurrentProfile();
                 var hdr10ColorSpace = ColorSpaceType.RgbFullG2084NoneP2020;
-                var scrgbColorSpace = (profile.IsAdvancedColorEnabled || ForceHdrOutput)
+                var scrgbColorSpace = profile.IsAdvancedColorEnabled
                     ? ColorSpaceType.RgbFullG10NoneP709
                     : ColorSpaceType.RgbFullG22NoneP709;
                 var swapChainFormat = swapChain.Description1.Format;
@@ -589,51 +576,35 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
                 if (TryGetOutputDescription(swapChain, out var outputDescription))
                 {
-                    if (outputDescription.MaxLuminance > 0.0f)
+                    var outputIsHdr = IsHdrOutputColorSpace(outputDescription.ColorSpace);
+                    if (!outputIsHdr)
                     {
-                        _displayMaxLuminanceNits = outputDescription.MaxLuminance;
-                    }
-
-                    if (ForceHdrOutput)
-                    {
-                        // In force mode, push 1.0 white toward panel peak to verify absolute HDR luminance path.
-                        _paperWhiteNits = MathF.Max(_displayMaxLuminanceNits, MathF.Max(profile.PeakBrightnessNits, 400.0f));
+                        _applySdrToneMap = true;
                     }
 
                     Trace.WriteLine($"HDR: Output info colorspace={outputDescription.ColorSpace}, bits={outputDescription.BitsPerColor}, maxNits={outputDescription.MaxLuminance:F1}, minNits={outputDescription.MinLuminance:F4}");
                 }
-                else if (ForceHdrOutput)
-                {
-                    _paperWhiteNits = MathF.Max(profile.PeakBrightnessNits, 400.0f);
-                }
 
-                if ((profile.IsAdvancedColorEnabled || ForceHdrOutput) && swapChainFormat == Format.R10G10B10A2_UNorm)
+                if (profile.IsAdvancedColorEnabled && swapChainFormat == Format.R10G10B10A2_UNorm)
                 {
                     if (TryApplyHdr10ColorSpace(swapChain3, swapChain, profile, hdr10ColorSpace))
                     {
                         return ColorSpaceApplyResult.Hdr10;
                     }
                 }
-                else if ((profile.IsAdvancedColorEnabled || ForceHdrOutput) && _isShaderPipelineAvailable)
+                else if (profile.IsAdvancedColorEnabled && _isShaderPipelineAvailable)
                 {
                     Trace.WriteLine($"HDR: Skip HDR10 colorspace trial because swapchain format={swapChainFormat} is not HDR10 format.");
                 }
 
                 if (TryApplyScRgbColorSpace(swapChain3, swapChain, scrgbColorSpace))
                 {
-                    return (profile.IsAdvancedColorEnabled || ForceHdrOutput)
+                    return profile.IsAdvancedColorEnabled
                         ? ColorSpaceApplyResult.HdrScRgb
                         : ColorSpaceApplyResult.Sdr;
                 }
 
-                if (!ForceHdrOutput)
-                {
-                    Trace.WriteLine($"HDR: SwapChain colorspace {scrgbColorSpace} not supported or failed.");
-                }
-                else
-                {
-                    Trace.WriteLine("HDR: FORCE mode: HDR10/scRGB set failed. SDR fallback path is intentionally skipped.");
-                }
+                Trace.WriteLine($"HDR: SwapChain colorspace {scrgbColorSpace} not supported or failed.");
 
                 using var resetSwapChain4 = swapChain.QueryInterfaceOrNull<IDXGISwapChain4>();
                 if (resetSwapChain4 is not null)
@@ -651,18 +622,27 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             }
         }
 
+        private static bool IsHdrOutputColorSpace(ColorSpaceType colorSpace)
+        {
+            if (colorSpace == ColorSpaceType.RgbFullG10NoneP709)
+            {
+                return true;
+            }
+
+            var text = colorSpace.ToString();
+            return text.Contains("G2084", StringComparison.OrdinalIgnoreCase)
+                || text.Contains("G10", StringComparison.OrdinalIgnoreCase);
+        }
+
         private bool TryApplyHdr10ColorSpace(IDXGISwapChain3 swapChain3, IDXGISwapChain1 swapChain, HdrDisplayEnvironment.HdrDisplayProfile profile, ColorSpaceType hdr10ColorSpace)
         {
             try
             {
-                if (!ForceHdrOutput)
+                var hdr10Support = swapChain3.CheckColorSpaceSupport(hdr10ColorSpace);
+                if ((hdr10Support & SwapChainColorSpaceSupportFlags.Present) == 0)
                 {
-                    var hdr10Support = swapChain3.CheckColorSpaceSupport(hdr10ColorSpace);
-                    if ((hdr10Support & SwapChainColorSpaceSupportFlags.Present) == 0)
-                    {
-                        Trace.WriteLine($"HDR: HDR10 colorspace not supported. support={hdr10Support}");
-                        return false;
-                    }
+                    Trace.WriteLine($"HDR: HDR10 colorspace not supported. support={hdr10Support}");
+                    return false;
                 }
 
                 swapChain3.SetColorSpace1(hdr10ColorSpace);
@@ -675,12 +655,12 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 }
 
                 _useHdr10Output = _isShaderPipelineAvailable;
-                Trace.WriteLine($"HDR: SwapChain colorspace set to {hdr10ColorSpace}, useHdr10Output={_useHdr10Output}, paperWhiteNits={_paperWhiteNits:0.0}, force={ForceHdrOutput}");
+                Trace.WriteLine($"HDR: SwapChain colorspace set to {hdr10ColorSpace}, useHdr10Output={_useHdr10Output}, paperWhiteNits={_paperWhiteNits:0.0}");
                 return true;
             }
             catch (Exception ex)
             {
-                Trace.WriteLine($"HDR: HDR10 SetColorSpace1 failed. force={ForceHdrOutput}, error={ex.Message}");
+                Trace.WriteLine($"HDR: HDR10 SetColorSpace1 failed. error={ex.Message}");
                 return false;
             }
         }
@@ -689,18 +669,15 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         {
             try
             {
-                if (!ForceHdrOutput)
+                var support = swapChain3.CheckColorSpaceSupport(scrgbColorSpace);
+                if ((support & SwapChainColorSpaceSupportFlags.Present) == 0)
                 {
-                    var support = swapChain3.CheckColorSpaceSupport(scrgbColorSpace);
-                    if ((support & SwapChainColorSpaceSupportFlags.Present) == 0)
-                    {
-                        Trace.WriteLine($"HDR: SwapChain colorspace {scrgbColorSpace} not supported for Present. support={support}");
-                        return false;
-                    }
+                    Trace.WriteLine($"HDR: SwapChain colorspace {scrgbColorSpace} not supported for Present. support={support}");
+                    return false;
                 }
 
                 swapChain3.SetColorSpace1(scrgbColorSpace);
-                Trace.WriteLine($"HDR: SwapChain colorspace set to {scrgbColorSpace}, force={ForceHdrOutput}");
+                Trace.WriteLine($"HDR: SwapChain colorspace set to {scrgbColorSpace}");
 
                 using var metadataResetSwapChain4 = swapChain.QueryInterfaceOrNull<IDXGISwapChain4>();
                 if (metadataResetSwapChain4 is not null)
@@ -713,7 +690,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             }
             catch (Exception ex)
             {
-                Trace.WriteLine($"HDR: scRGB SetColorSpace1 failed. force={ForceHdrOutput}, error={ex.Message}");
+                Trace.WriteLine($"HDR: scRGB SetColorSpace1 failed. error={ex.Message}");
                 return false;
             }
         }
@@ -808,8 +785,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             _isShaderPipelineAvailable = false;
             _isShaderRenderLogged = false;
             _useHdr10Output = false;
+            _applySdrToneMap = false;
             _paperWhiteNits = 80.0f;
-            _displayMaxLuminanceNits = 1000.0f;
 
             _context?.Dispose();
             _context = null;

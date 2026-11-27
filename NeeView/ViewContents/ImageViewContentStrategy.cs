@@ -83,22 +83,48 @@ namespace NeeView
                 _imageControl?.Dispose();
                 _imageControl = null;
 
-                if (viewData.ImageSource is DrawingImage)
+                var useTrueHdrSwapChain = ShouldUseTrueHdrSwapChain(viewData.ImageSource);
+                var presentationImageSource = GetSafePresentationImageSource(viewData.ImageSource, useTrueHdrSwapChain);
+
+                if (presentationImageSource is DrawingImage)
                 {
-                    _imageControl = new CropImageContentControl(_viewContent.Element, viewData.ImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
+                    _imageControl = new CropImageContentControl(_viewContent.Element, presentationImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
                 }
-                else if (ShouldUseTrueHdrSwapChain(viewData.ImageSource))
+                else if (useTrueHdrSwapChain)
                 {
                     Trace.WriteLine("HDR: Use true HDR swap-chain presentation path.");
-                    _imageControl = new HdrSwapChainImageContentControl(_viewContent.Element, viewData.ImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
+                    _imageControl = new HdrSwapChainImageContentControl(_viewContent.Element, presentationImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
                 }
                 else
                 {
-                    _imageControl = new BrushImageContentControl(_viewContent.Element, viewData.ImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
+                    _imageControl = new BrushImageContentControl(_viewContent.Element, presentationImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
                 }
                 _imageControl.ScalingMode = ScalingMode;
                 return _imageControl;
             }
+        }
+
+        private static ImageSource GetSafePresentationImageSource(ImageSource source, bool useTrueHdrSwapChain)
+        {
+            if (useTrueHdrSwapChain)
+            {
+                return source;
+            }
+
+            if (source is not BitmapSource bitmapSource)
+            {
+                return source;
+            }
+
+            if (bitmapSource.Format != PixelFormats.Rgba128Float)
+            {
+                return source;
+            }
+
+            Trace.WriteLine("HDR: AdvancedColor disabled. Convert Rgba128Float source to SDR Bgra32 for safe presentation.");
+            var sdrBitmap = new FormatConvertedBitmap(bitmapSource, PixelFormats.Bgra32, null, 0);
+            sdrBitmap.Freeze();
+            return sdrBitmap;
         }
 
         private static bool ShouldUseTrueHdrSwapChain(ImageSource imageSource)
@@ -114,6 +140,11 @@ namespace NeeView
             }
 
             if (!Config.Current.Image.Standard.IsHdrDisplayEnabled)
+            {
+                return false;
+            }
+
+            if (!HdrDisplayEnvironment.GetCurrentProfile().IsAdvancedColorEnabled)
             {
                 return false;
             }

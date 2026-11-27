@@ -57,10 +57,26 @@ namespace NeeView
             }
 
             BitmapSource bitmapSource = _bitmapFactory.CreateBitmapSource(stream, PictureInfo?.BitmapInfo, size, setting, token);
+            var displayProfile = HdrDisplayEnvironment.GetCurrentProfile();
+            var isHdrDisplayRequested = Config.Current.Image.Standard.IsHdrDisplayEnabled;
+            var isHdrDisplayActive = isHdrDisplayRequested && displayProfile.IsAdvancedColorEnabled;
+            Trace.WriteLine($"HDR: Effective state requested={isHdrDisplayRequested}, active={isHdrDisplayActive}, advancedColor={displayProfile.IsAdvancedColorEnabled}, detail={displayProfile.Detail}");
 
-            if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+            if (!displayProfile.IsAdvancedColorEnabled && bitmapSource.Format == PixelFormats.Rgba128Float)
             {
-                var displayProfile = HdrDisplayEnvironment.GetCurrentProfile();
+                Trace.WriteLine($"HDR: AdvancedColor disabled. Normalize float bitmap to SDR Bgra32. Entry={ArchiveEntry.EntryLastName}");
+                var normalized = new FormatConvertedBitmap(bitmapSource, PixelFormats.Bgra32, null, 0);
+                normalized.Freeze();
+                bitmapSource = normalized;
+            }
+
+            if (isHdrDisplayRequested && !displayProfile.IsAdvancedColorEnabled)
+            {
+                Trace.WriteLine($"HDR: Ignore HDR toggle because AdvancedColor is disabled. Entry={ArchiveEntry.EntryLastName}");
+            }
+
+            if (isHdrDisplayActive)
+            {
                 var preferHighlightPreservation = displayProfile.IsAdvancedColorEnabled && TrueHdrPresentationProbe.Capability.IsReadyForSwapChainPath;
                 Trace.WriteLine($"HDR: AdvancedColor check result={displayProfile.IsAdvancedColorEnabled}, bpc={displayProfile.BitsPerColorChannel}, peak={displayProfile.PeakBrightnessNits:0}nits, detail={displayProfile.Detail}");
                 Trace.WriteLine($"HDR: preferHighlightPreservation={preferHighlightPreservation}");
@@ -73,11 +89,6 @@ namespace NeeView
                     bitmapSource = cached;
                     PictureInfo?.SetPixelInfo(bitmapSource);
                     return bitmapSource;
-                }
-
-                if (!displayProfile.IsAdvancedColorEnabled)
-                {
-                    Trace.WriteLine($"HDR: AdvancedColor disabled or unknown. Try gain map merge anyway Entry={ArchiveEntry.EntryLastName}");
                 }
 
                 try

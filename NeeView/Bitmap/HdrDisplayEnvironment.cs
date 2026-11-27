@@ -1,6 +1,12 @@
 using System;
 using System.Text;
 using System.Runtime.InteropServices;
+using System.Windows.Interop;
+using Vortice.DXGI;
+using Windows.Win32;
+using Windows.Win32.Foundation;
+using Windows.Win32.Graphics.Gdi;
+using Windows.Win32.UI.WindowsAndMessaging;
 
 namespace NeeView
 {
@@ -152,71 +158,208 @@ namespace NeeView
 
             try
             {
-                var result = GetDisplayConfigBufferSizes(QdcOnlyActivePaths, out var pathCount, out var modeCount);
-                if (result != ErrorSuccess || pathCount == 0)
+                var hasDisplayConfig = TryGetDisplayConfigAdvancedColor(out var displayEnabled, out var displayBits, out var displayDetail);
+                if (hasDisplayConfig)
                 {
-                    detail = $"GetDisplayConfigBufferSizes result={result}, pathCount={pathCount}, modeCount={modeCount}";
-                    return false;
+                    maxBitsPerColorChannel = Math.Max(maxBitsPerColorChannel, displayBits);
                 }
 
-                var paths = new DisplayConfigPathInfo[pathCount];
-                var modes = new DisplayConfigModeInfoDummy[Math.Max(modeCount, 1u)];
-                result = QueryDisplayConfig(QdcOnlyActivePaths, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero);
-                if (result != ErrorSuccess)
+                if (TryGetMainWindowOutputAdvancedColor(out var windowEnabled, out var windowBits, out var windowDetail))
                 {
-                    detail = $"QueryDisplayConfig result={result}, pathCount={pathCount}, modeCount={modeCount}";
-                    return false;
-                }
+                    maxBitsPerColorChannel = Math.Max(maxBitsPerColorChannel, windowBits);
 
-                var queriedCount = 0;
-                var enabledCount = 0;
-                var status = new StringBuilder();
-                status.Append($"paths={pathCount}");
-
-                for (int i = 0; i < pathCount; i++)
-                {
-                    var target = paths[i].TargetInfo;
-                    var packet = new DisplayConfigGetAdvancedColorInfo()
+                    // Prefer the current window's output state.
+                    // DisplayConfig is queried across active paths, so it can reflect another monitor.
+                    // When both are available, require both to be enabled to avoid false positives.
+                    if (hasDisplayConfig)
                     {
-                        Header = new DisplayConfigDeviceInfoHeader()
-                        {
-                            Type = DisplayConfigDeviceInfoGetAdvancedColorInfo,
-                            Size = (uint)Marshal.SizeOf<DisplayConfigGetAdvancedColorInfo>(),
-                            AdapterId = target.AdapterId,
-                            Id = target.Id,
-                        },
-                    };
-
-                    var getInfoResult = DisplayConfigGetDeviceInfo(ref packet);
-                    if (getInfoResult != ErrorSuccess)
-                    {
-                        status.Append($", p{i}:err={getInfoResult}");
-                        continue;
+                        detail = $"displayConfig=({displayDetail}), window=({windowDetail}), windowEnabled={windowEnabled}";
+                        return displayEnabled && windowEnabled;
                     }
 
-                    queriedCount++;
-
-                    const uint advancedColorSupportedMask = 1u << 0;
-                    const uint advancedColorEnabledMask = 1u << 1;
-                    var isSupported = (packet.Value & advancedColorSupportedMask) != 0;
-                    var isEnabled = (packet.Value & advancedColorEnabledMask) != 0;
-                    maxBitsPerColorChannel = Math.Max(maxBitsPerColorChannel, (int)packet.BitsPerColorChannel);
-                    if (isEnabled)
-                    {
-                        enabledCount++;
-                    }
-
-                    status.Append($", p{i}:value=0x{packet.Value:X8},supported={isSupported},enabled={isEnabled},bpc={packet.BitsPerColorChannel}");
+                    detail = windowDetail;
+                    return windowEnabled;
                 }
 
-                detail = status.Append($", queried={queriedCount}, enabled={enabledCount}").ToString();
-                return enabledCount > 0;
+                if (hasDisplayConfig)
+                {
+                    detail = displayDetail;
+                    return displayEnabled;
+                }
+
+                detail = "HDR profile unavailable";
+                return false;
             }
             catch (Exception ex)
             {
                 detail = ex.Message;
                 return false;
             }
+        }
+
+        private static bool TryGetDisplayConfigAdvancedColor(out bool isEnabled, out int maxBitsPerColorChannel, out string detail)
+        {
+            isEnabled = false;
+            maxBitsPerColorChannel = 8;
+            detail = string.Empty;
+
+            var result = GetDisplayConfigBufferSizes(QdcOnlyActivePaths, out var pathCount, out var modeCount);
+            if (result != ErrorSuccess || pathCount == 0)
+            {
+                detail = $"GetDisplayConfigBufferSizes result={result}, pathCount={pathCount}, modeCount={modeCount}";
+                return false;
+            }
+
+            var paths = new DisplayConfigPathInfo[pathCount];
+            var modes = new DisplayConfigModeInfoDummy[Math.Max(modeCount, 1u)];
+            result = QueryDisplayConfig(QdcOnlyActivePaths, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero);
+            if (result != ErrorSuccess)
+            {
+                detail = $"QueryDisplayConfig result={result}, pathCount={pathCount}, modeCount={modeCount}";
+                return false;
+            }
+
+            var queriedCount = 0;
+            var enabledCount = 0;
+            var status = new StringBuilder();
+            status.Append($"paths={pathCount}");
+
+            for (int i = 0; i < pathCount; i++)
+            {
+                var target = paths[i].TargetInfo;
+                var packet = new DisplayConfigGetAdvancedColorInfo()
+                {
+                    Header = new DisplayConfigDeviceInfoHeader()
+                    {
+                        Type = DisplayConfigDeviceInfoGetAdvancedColorInfo,
+                        Size = (uint)Marshal.SizeOf<DisplayConfigGetAdvancedColorInfo>(),
+                        AdapterId = target.AdapterId,
+                        Id = target.Id,
+                    },
+                };
+
+                var getInfoResult = DisplayConfigGetDeviceInfo(ref packet);
+                if (getInfoResult != ErrorSuccess)
+                {
+                    status.Append($", p{i}:err={getInfoResult}");
+                    continue;
+                }
+
+                queriedCount++;
+
+                const uint advancedColorSupportedMask = 1u << 0;
+                const uint advancedColorEnabledMask = 1u << 1;
+                var isSupported = (packet.Value & advancedColorSupportedMask) != 0;
+                var isPathEnabled = (packet.Value & advancedColorEnabledMask) != 0;
+                maxBitsPerColorChannel = Math.Max(maxBitsPerColorChannel, (int)packet.BitsPerColorChannel);
+                if (isPathEnabled)
+                {
+                    enabledCount++;
+                }
+
+                status.Append($", p{i}:value=0x{packet.Value:X8},supported={isSupported},enabled={isPathEnabled},bpc={packet.BitsPerColorChannel}");
+            }
+
+            // If multiple active paths are mixed (enabled/disabled), do not treat as HDR-enabled
+            // unless the main-window output could be resolved separately.
+            isEnabled = queriedCount > 0 && enabledCount == queriedCount;
+            detail = status.Append($", queried={queriedCount}, enabled={enabledCount}").ToString();
+            return true;
+        }
+
+        private static bool TryGetMainWindowOutputAdvancedColor(out bool isEnabled, out int bitsPerColorChannel, out string detail)
+        {
+            isEnabled = false;
+            bitsPerColorChannel = 8;
+            detail = string.Empty;
+
+            try
+            {
+                var mainWindow = App.Current?.MainWindow;
+                if (mainWindow is null)
+                {
+                    detail = "DXGI monitor profile unavailable: main window is null";
+                    return false;
+                }
+
+                var hwnd = new WindowInteropHelper(mainWindow).Handle;
+                if (hwnd == IntPtr.Zero)
+                {
+                    detail = "DXGI monitor profile unavailable: window handle is zero";
+                    return false;
+                }
+
+                var monitor = PInvoke.MonitorFromWindow((HWND)hwnd, MONITOR_FROM_FLAGS.MONITOR_DEFAULTTONEAREST);
+                if (monitor == IntPtr.Zero)
+                {
+                    detail = "DXGI monitor profile unavailable: monitor handle is zero";
+                    return false;
+                }
+
+                using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory6>();
+                for (uint adapterIndex = 0; ; adapterIndex++)
+                {
+                    var adapterResult = factory.EnumAdapters1(adapterIndex, out IDXGIAdapter1 adapter);
+                    if (adapterResult.Failure || adapter is null)
+                    {
+                        break;
+                    }
+
+                    using (adapter)
+                    {
+                        for (uint outputIndex = 0; ; outputIndex++)
+                        {
+                            var outputResult = adapter.EnumOutputs(outputIndex, out IDXGIOutput output);
+                            if (outputResult.Failure || output is null)
+                            {
+                                break;
+                            }
+
+                            using (output)
+                            {
+                                var outputDescription = output.Description;
+                                if (outputDescription.Monitor != monitor)
+                                {
+                                    continue;
+                                }
+
+                                using var output6 = output.QueryInterfaceOrNull<IDXGIOutput6>();
+                                if (output6 is null)
+                                {
+                                    detail = "DXGI monitor matched but IDXGIOutput6 is unavailable";
+                                    return false;
+                                }
+
+                                var description1 = output6.Description1;
+                                bitsPerColorChannel = (int)Math.Max(description1.BitsPerColor, 8u);
+                                isEnabled = IsHdrOutputColorSpace(description1.ColorSpace);
+                                detail = $"DXGI monitor profile: colorspace={description1.ColorSpace}, bits={description1.BitsPerColor}, maxNits={description1.MaxLuminance:0.0}, minNits={description1.MinLuminance:0.0000}";
+                                return true;
+                            }
+                        }
+                    }
+                }
+
+                detail = "DXGI monitor profile unavailable: matching output was not found";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                detail = $"DXGI monitor profile exception: {ex.Message}";
+                return false;
+            }
+        }
+
+        private static bool IsHdrOutputColorSpace(ColorSpaceType colorSpace)
+        {
+            if (colorSpace == ColorSpaceType.RgbFullG22NoneP709)
+            {
+                return false;
+            }
+
+            var colorSpaceName = colorSpace.ToString();
+            return colorSpaceName.Contains("G2084", StringComparison.OrdinalIgnoreCase)
+                || colorSpaceName.Contains("G10", StringComparison.OrdinalIgnoreCase);
         }
     }
 }

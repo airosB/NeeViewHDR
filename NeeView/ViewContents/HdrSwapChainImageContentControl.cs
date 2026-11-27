@@ -12,11 +12,8 @@ namespace NeeView
     /// </summary>
     public class HdrSwapChainImageContentControl : ImageContentControl
     {
-        private static readonly bool EnableTopLevelViewer = IsTopLevelViewerEnabled();
-
         private BitmapSource? _bitmapSource;
         private Rect _viewbox;
-        private HdrTopLevelViewerWindow? _topLevelViewerWindow;
 
         public HdrSwapChainImageContentControl(PageFrameElement source, ImageSource image, ViewContentSize contentSize, PageBackgroundSource backgroundSource)
             : base(source, image, contentSize, backgroundSource)
@@ -39,49 +36,11 @@ namespace NeeView
             {
                 if (_bitmapSource is not null)
                 {
-                    var sourceRect = CreatePresentationSourceRect(_bitmapSource);
-                    host.PresentBitmap(_bitmapSource, sourceRect);
-
-                    if (EnableTopLevelViewer)
-                    {
-                        EnsureTopLevelViewer(_bitmapSource, sourceRect);
-                    }
+                    host.PresentBitmap(_bitmapSource, CreatePresentationSourceRect(_bitmapSource));
                 }
             };
 
             return new TargetElement(host, host);
-        }
-
-        private static bool IsTopLevelViewerEnabled()
-        {
-            var env = System.Environment.GetEnvironmentVariable("NEEVIEW_HDR_OPEN_TOPLEVEL_VIEWER");
-            if (string.Equals(env, "1", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(env, "true", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            if (AppContext.TryGetSwitch("NeeView.HdrOpenTopLevelViewer", out var enabled) && enabled)
-            {
-                return true;
-            }
-
-            return false;
-        }
-
-        private void EnsureTopLevelViewer(BitmapSource bitmap, Int32Rect? sourceRect)
-        {
-            if (_topLevelViewerWindow is not null)
-            {
-                return;
-            }
-
-            _topLevelViewerWindow = new HdrTopLevelViewerWindow(bitmap, sourceRect)
-            {
-                Owner = App.Current.MainWindow,
-            };
-            _topLevelViewerWindow.Closed += (_, _) => _topLevelViewerWindow = null;
-            _topLevelViewerWindow.Show();
         }
 
         private Int32Rect? CreatePresentationSourceRect(BitmapSource bitmap)
@@ -133,9 +92,6 @@ namespace NeeView
         {
             if (disposing)
             {
-                _topLevelViewerWindow?.Close();
-                _topLevelViewerWindow = null;
-
                 if (this.Content is Grid grid)
                 {
                     foreach (var child in grid.Children)
