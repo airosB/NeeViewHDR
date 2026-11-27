@@ -12,6 +12,7 @@ namespace NeeView.PageFrames
         private readonly PageFrameContext _context;
         private readonly PageFrameContainerCollection _containers;
         private readonly PageFrameRectMath _math;
+        private const double RetentionMarginScale = 1.5;
 
 
         public PageFrameContainerCleaner(PageFrameContext context, PageFrameContainerCollection containers)
@@ -28,9 +29,26 @@ namespace NeeView.PageFrames
         /// </summary>
         public void Cleanup(Rect viewRect)
         {
-            Cleanup(viewRect, LinkedListDirection.Previous);
-            Cleanup(viewRect, LinkedListDirection.Next);
+            var retainedRect = CreateRetainedRect(viewRect);
+            Cleanup(retainedRect, LinkedListDirection.Previous);
+            Cleanup(retainedRect, LinkedListDirection.Next);
             //_layout.Layout(Anchor.Node); .. これいる？
+        }
+
+        private static Rect CreateRetainedRect(Rect viewRect)
+        {
+            if (viewRect.IsEmpty)
+            {
+                return viewRect;
+            }
+
+            var marginX = viewRect.Width * RetentionMarginScale;
+            var marginY = viewRect.Height * RetentionMarginScale;
+            return new Rect(
+                viewRect.X - marginX,
+                viewRect.Y - marginY,
+                viewRect.Width + marginX * 2.0,
+                viewRect.Height + marginY * 2.0);
         }
 
         private void Cleanup(Rect viewRect, LinkedListDirection direction)

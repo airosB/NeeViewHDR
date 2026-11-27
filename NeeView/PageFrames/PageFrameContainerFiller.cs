@@ -75,7 +75,7 @@ namespace NeeView.PageFrames
                     {
                         SetContainerAlignment(anchor, node);
                     }
-                    node = _containers.EnsureLatestContainerNode(pos, direction, CreateContainerNodeOptions.Default);
+                    node = _containers.EnsureLatestContainerNode(pos, direction, CreateContainerNodeOptions.Stable);
                 }
                 if (node is null) break;
                 rest -= GetContainerSpan(node.Value);

@@ -6,6 +6,7 @@ using NeeLaboratory.Linq;
 using NeeView;
 using NeeView.Maths;
 using System;
+using System.Diagnostics;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
@@ -28,7 +29,7 @@ namespace NeeView.PageFrames
         private readonly GridLine _gridLine;
         private readonly SizeSource _sizeSource;
         private PageFrame _pageFrame;
-        private readonly Page? _nextPage;
+        private Page? _nextPage;
         private readonly PageFrameActivity _activity;
 
         /// <summary>
@@ -42,7 +43,7 @@ namespace NeeView.PageFrames
         private readonly LoupeTransformContext _loupeContext;
 
         private readonly PageFrameContext _context;
-        private readonly List<Page> _pages;
+        private List<Page> _pages = new();
         private List<ViewContent> _viewContents;
 
         /// <summary>
@@ -71,6 +72,9 @@ namespace NeeView.PageFrames
 
         private bool _disposedValue = false;
         private readonly DisposableCollection _disposables = new();
+        private readonly DisposableCollection _pageSubscriptions = new();
+        private readonly DisposableCollection _viewContentDisposables = new();
+        private readonly DisposableCollection _viewContentSubscriptions = new();
 
 
         /// <summary>
@@ -97,17 +101,9 @@ namespace NeeView.PageFrames
             _context = context;
 
             _pageFrame = pageFrame;
-            _pages = _pageFrame.Elements.Select(e => e.Page).Distinct().ToList();
-            foreach (var page in _pages)
-            {
-                _disposables.Add(page.SubscribeSizeChanged(AppDispatcher.BeginInvokeHandler(Page_SizeChanged)));
-            }
-
             _nextPage = nextPage;
-            if (_nextPage is not null)
-            {
-                _disposables.Add(_nextPage.SubscribeSizeChanged(AppDispatcher.BeginInvokeHandler(NextPage_SizeChanged)));
-            }
+            _disposables.Add(_pageSubscriptions);
+            UpdatePageSubscriptions();
 
             _activity = activity;
 
@@ -117,6 +113,9 @@ namespace NeeView.PageFrames
 
             _baseScaleTransform = baseScaleTransform;
             _disposables.Add(_baseScaleTransform.SubscribeScaleChanged(BaseScaleTransform_ScaleChanged));
+
+            _disposables.Add(_viewContentDisposables);
+            _disposables.Add(_viewContentSubscriptions);
 
             _calculator = calculator;
 
@@ -288,20 +287,51 @@ namespace NeeView.PageFrames
             ContentSizeChanged?.Invoke(this, EventArgs.Empty);
         }
 
-        public void SetSource(PageFrame pageFrame)
+        private void UpdatePageSubscriptions()
+        {
+            _pageSubscriptions.Dispose();
+            _pageSubscriptions.Clear();
+
+            _pages = _pageFrame.Elements.Select(e => e.Page).Distinct().ToList();
+            foreach (var page in _pages)
+            {
+                _pageSubscriptions.Add(page.SubscribeSizeChanged(AppDispatcher.BeginInvokeHandler(Page_SizeChanged)));
+            }
+
+            if (_nextPage is not null)
+            {
+                _pageSubscriptions.Add(_nextPage.SubscribeSizeChanged(AppDispatcher.BeginInvokeHandler(NextPage_SizeChanged)));
+            }
+        }
+
+        public void SetSource(PageFrame pageFrame, Page? nextPage)
         {
             var isForce = DirtyLevel >= PageFrameDirtyLevel.Heavy;
             _dirtyLevel = PageFrameDirtyLevel.Clean;
 
-            if (!_pageFrame.IsMatch(pageFrame)) throw new ArgumentException("Resources do not match");
             if (!isForce && _pageFrame.Equals(pageFrame)) return;
 
             _pageFrame = pageFrame;
+            _nextPage = nextPage;
+            UpdatePageSubscriptions();
 
-            foreach ((var viewContent, var element) in _viewContents.Zip(_pageFrame.Elements))
+            var scale = CreateElementScale();
+            Trace.WriteLine($"HDRDBG: PageFrameContent.SetSource frame={_pageFrame.FrameRange}, oldCount={_viewContents.Count}, newCount={_pageFrame.Elements.Count}, isForce={isForce}");
+            if (_viewContents.Count == _pageFrame.Elements.Count)
             {
-                viewContent.SetSource(element, CreateElementScale(), _pageFrame.Angle, isForce);
+                Trace.WriteLine($"HDRDBG: PageFrameContent.SetSource reuse-viewcontents frame={_pageFrame.FrameRange}");
+                foreach ((var viewContent, var element) in _viewContents.Zip(_pageFrame.Elements))
+                {
+                    viewContent.SetSource(element, scale, _pageFrame.Angle, isForce, _viewContentFactory.GetViewSource(element));
+                }
+                SyncContentVisualTree();
             }
+            else
+            {
+                Trace.WriteLine($"HDRDBG: PageFrameContent.SetSource recreate-viewcontents frame={_pageFrame.FrameRange}, oldCount={_viewContents.Count}, newCount={_pageFrame.Elements.Count}");
+                ResizeAndReuseViewContents(scale, isForce);
+            }
+
             UpdateTransform();
             UpdateElementLayout();
             Stretch(false);
@@ -373,23 +403,92 @@ namespace NeeView.PageFrames
         [MemberNotNull(nameof(_viewContents))]
         private void CreateContents()
         {
-            _contentCanvas.Children.Clear();
-
-            // layout contents
-            _viewContents = _pageFrame.Elements
-                .Select((e, index) => _viewContentFactory.Create(e, CreateElementScale(), _activity, index))
-                .ToList();
-            _disposables.AddRange(_viewContents);
-            foreach (var content in _viewContents.Direction(_pageFrame.Direction))
-            {
-                content.Initialize();
-                _contentCanvas.Children.Add(content);
-                _disposables.Add(content.SubscribeViewContentChanged(ViewContent_Changed));
-            }
+            RecreateViewContents();
 
             UpdateTransform();
             UpdateElementLayout();
             Stretch(false);
+        }
+
+        [MemberNotNull(nameof(_viewContents))]
+        private void RecreateViewContents()
+        {
+            Trace.WriteLine($"HDRDBG: RecreateViewContents frame={_pageFrame.FrameRange}, oldCount={_viewContents?.Count ?? 0}, newCount={_pageFrame.Elements.Count}");
+            _viewContentDisposables.Dispose();
+            _viewContentDisposables.Clear();
+            _viewContentSubscriptions.Dispose();
+            _viewContentSubscriptions.Clear();
+
+            _viewContents = _pageFrame.Elements
+                .Select((e, index) => _viewContentFactory.Create(e, CreateElementScale(), _activity, index))
+                .ToList();
+
+            foreach (var content in _viewContents)
+            {
+                _viewContentDisposables.Add(content);
+                content.Initialize();
+            }
+
+            RefreshViewContentSubscriptions();
+
+            SyncContentVisualTree();
+        }
+
+        [MemberNotNull(nameof(_viewContents))]
+        private void ResizeAndReuseViewContents(PageFrameElementScale scale, bool isForce)
+        {
+            var oldContents = _viewContents ?? new List<ViewContent>();
+            var nextContents = new List<ViewContent>(_pageFrame.Elements.Count);
+
+            for (int i = 0; i < _pageFrame.Elements.Count; i++)
+            {
+                var element = _pageFrame.Elements[i];
+
+                if (i < oldContents.Count)
+                {
+                    var reused = oldContents[i];
+                    reused.SetSource(element, scale, _pageFrame.Angle, isForce, _viewContentFactory.GetViewSource(element));
+                    nextContents.Add(reused);
+                }
+                else
+                {
+                    var created = _viewContentFactory.Create(element, scale, _activity, i);
+                    _viewContentDisposables.Add(created);
+                    created.Initialize();
+                    nextContents.Add(created);
+                }
+            }
+
+            for (int i = _pageFrame.Elements.Count; i < oldContents.Count; i++)
+            {
+                var removed = oldContents[i];
+                _viewContentDisposables.Remove(removed);
+                removed.Dispose();
+            }
+
+            _viewContents = nextContents;
+            RefreshViewContentSubscriptions();
+            SyncContentVisualTree();
+        }
+
+        private void RefreshViewContentSubscriptions()
+        {
+            _viewContentSubscriptions.Dispose();
+            _viewContentSubscriptions.Clear();
+
+            foreach (var content in _viewContents ?? Enumerable.Empty<ViewContent>())
+            {
+                _viewContentSubscriptions.Add(content.SubscribeViewContentChanged(ViewContent_Changed));
+            }
+        }
+
+        private void SyncContentVisualTree()
+        {
+            _contentCanvas.Children.Clear();
+            foreach (var content in _viewContents.Direction(_pageFrame.Direction))
+            {
+                _contentCanvas.Children.Add(content);
+            }
         }
 
         private void ViewContent_Changed(object? sender, ViewContentChangedEventArgs e)

@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Diagnostics;
 
 namespace NeeView.PageFrames
 {
@@ -50,13 +51,16 @@ namespace NeeView.PageFrames
         {
             //Debug.WriteLine($"PageFrameContainer.Update: {frame}, {nextPage?.Index}");
 
-            if (container.Content is PageFrameContent frameContent && frameContent.PageFrame.IsMatch(frame) && container.DirtyLevel < PageFrameDirtyLevel.Replace)
+            if (container.Content is PageFrameContent frameContent && container.DirtyLevel < PageFrameDirtyLevel.Replace)
             {
-                frameContent.SetSource(frame);
+                Trace.WriteLine($"HDRDBG: PageFrameContainerFactory.Update reuse content range={frame.FrameRange}, dirty={container.DirtyLevel}, oldRange={frameContent.FrameRange}");
+                frameContent.SetSource(frame, nextPage);
                 container.UpdateFrame();
             }
             else
             {
+                var contentType = container.Content?.GetType().Name ?? "null";
+                Trace.WriteLine($"HDRDBG: PageFrameContainerFactory.Update recreate content range={frame.FrameRange}, dirty={container.DirtyLevel}, contentType={contentType}");
                 var activity = container.Activity;
                 var key = PageFrameTransformTool.CreateKey(frame);
                 var transform = new PageFrameTransformAccessor(_transformMap, _transformMap.ElementAt(key));

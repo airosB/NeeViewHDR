@@ -33,11 +33,11 @@ namespace NeeView
         private static readonly object _cacheTrimLock = new();
         private static long _cacheTotalBytes;
         private static long _finalBitmapCacheTotalBytes;
-        private const int CacheLimit = 192;
-        private const int FinalBitmapCacheLimit = 128;
+        private const int CacheLimit = 256;
+        private const int FinalBitmapCacheLimit = 96;
         private const int GainPowLutCacheLimit = 128;
-        private const long CacheBytesLimit = 512L * 1024L * 1024L;
-        private const long FinalBitmapCacheBytesLimit = 1024L * 1024L * 1024L;
+        private const long CacheBytesLimit = 768L * 1024L * 1024L;
+        private const long FinalBitmapCacheBytesLimit = 1536L * 1024L * 1024L;
         private const double MemoryPressureThreshold = 0.88;
 
         internal static BitmapSource? TryCreateHdrBitmap(Stream sourceStream, BitmapSource sourceBitmap, HdrDisplayEnvironment.HdrDisplayProfile displayProfile, string? cacheKey = null, bool preferHighlightPreservation = false)

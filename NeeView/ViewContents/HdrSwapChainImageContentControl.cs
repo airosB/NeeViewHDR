@@ -68,6 +68,12 @@ namespace NeeView
             _host.PresentBitmap(bitmap, CreatePresentationSourceRect(bitmap), initialPreferHdrPresentation);
 
             var root = new Grid();
+            root.Children.Add(new Rectangle()
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                Fill = Brushes.Black,
+            });
             root.Children.Add(_fallbackRectangle);
             root.Children.Add(_host);
 

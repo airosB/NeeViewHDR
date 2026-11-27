@@ -654,6 +654,19 @@ namespace NeeView.PageFrames
             this.Visibility = IsStable ? Visibility.Visible : Visibility.Collapsed;
         }
 
+        public void PrepareForRecycle()
+        {
+            StopTransitionSwapTimer();
+            _transitionContentControl.Visibility = Visibility.Collapsed;
+            _transitionContentControl.Content = null;
+            _transitionContentControl.Opacity = 1.0;
+            DisposeDeferredContent();
+            CancelFadeAnime();
+            this.IsHitTestVisible = true;
+            this.Opacity = 1.0;
+            SetStable(false);
+        }
+
         /// <summary>
         /// Wait Load ViewSource
         /// </summary>

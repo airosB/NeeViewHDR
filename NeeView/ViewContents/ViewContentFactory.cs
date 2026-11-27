@@ -19,8 +19,13 @@ namespace NeeView
 
         public ViewContent Create(PageFrameElement element, PageFrameElementScale scale, PageFrameActivity activity, int index)
         {
-            var viewSource = _viewSourceMap.Get(element.Page, element.PagePart, element.PageDataSource);
+            var viewSource = GetViewSource(element);
             return new ViewContent(_context, element, scale, viewSource, activity, _backgroundSource, index);
+        }
+
+        public ViewSource GetViewSource(PageFrameElement element)
+        {
+            return _viewSourceMap.Get(element.Page, element.PagePart, element.PageDataSource);
         }
 
         protected virtual void Dispose(bool disposing)

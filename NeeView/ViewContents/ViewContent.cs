@@ -23,10 +23,11 @@ namespace NeeView
         private PageFrameElementScale _scale;
         private double _angle;
         private readonly PageFrameActivity _activity;
-        private readonly ViewSource _viewSource;
+        private ViewSource _viewSource;
         private readonly ViewContentSize _viewContentSize;
         private bool _disposedValue;
         private readonly DisposableCollection _disposables = new();
+        private readonly DisposableCollection _sourceDisposables = new();
         private readonly SizeSource _sizeSource;
         private readonly PageBackgroundSource _backgroundSource;
         private readonly int _index;
@@ -93,6 +94,7 @@ namespace NeeView
             {
                 if (disposing)
                 {
+                    _sourceDisposables.Dispose();
                     _strategy?.Dispose();
                     _disposables.Dispose();
 
@@ -116,8 +118,7 @@ namespace NeeView
             if (_initialized) return;
             _initialized = true;
 
-            _disposables.Add(_viewSource.SubscribeDataSourceChanged(ViewSource_DataChanged));
-            _disposables.Add(_element.Page.SubscribeContentChanged(AppDispatcher.BeginInvokeHandler(Page_ContentChanged)));
+            AttachSourceSubscriptions();
 
             UpdateContent(_viewSource.DataSource);
 
@@ -133,22 +134,40 @@ namespace NeeView
         /// <param name="scale">表示のスケール情報</param>
         /// <param name="force">強制更新</param>
         /// <exception cref="ArgumentException"></exception>
-        public void SetSource(PageFrameElement element, PageFrameElementScale scale, double angle, bool force)
+        public void SetSource(PageFrameElement element, PageFrameElementScale scale, double angle, bool force, ViewSource? viewSource = null)
         {
             if (_disposedValue) return;
 
-            if (!_element.IsMatch(element)) throw new ArgumentException("Resources do not match");
-            if (!force && _element.Equals(element) && _scale == scale && _angle == angle) return;
+            var isMatch = _element.IsMatch(element);
+            if (viewSource is null && !isMatch) throw new ArgumentException("Resources do not match");
+
+            var nextViewSource = viewSource ?? _viewSource;
+            var isViewSourceChanged = !ReferenceEquals(_viewSource, nextViewSource);
+
+            if (!force && _element.Equals(element) && _scale == scale && _angle == angle && !isViewSourceChanged) return;
 
             var angleChanged = _angle != angle;
+            var pageChanged = _element.Page != element.Page;
 
             _element = element;
             _scale = scale;
             _angle = angle;
             _viewContentSize.SetSource(_element, scale);
 
+            if (isViewSourceChanged)
+            {
+                _viewSource = nextViewSource;
+            }
+
+            if (_initialized && (isViewSourceChanged || pageChanged))
+            {
+                _sourceDisposables.Dispose();
+                _sourceDisposables.Clear();
+                AttachSourceSubscriptions();
+            }
+
             // 強制更新であれば読み込み前に一度コンテンツ生成をしておく
-            if (force)
+            if (force || isViewSourceChanged)
             {
                 UpdateContent(_viewSource.DataSource);
             }
@@ -162,6 +181,12 @@ namespace NeeView
 
             LocalDebug.WriteLine($"OnSourceChanged: {ArchiveEntry} ({LayoutSize})");
             OnSourceChanged();
+        }
+
+        private void AttachSourceSubscriptions()
+        {
+            _sourceDisposables.Add(_viewSource.SubscribeDataSourceChanged(ViewSource_DataChanged));
+            _sourceDisposables.Add(_element.Page.SubscribeContentChanged(AppDispatcher.BeginInvokeHandler(Page_ContentChanged)));
         }
 
         private void OnSourceChanged()
@@ -323,8 +348,29 @@ namespace NeeView
         {
             if (_disposedValue) throw new ObjectDisposedException(this.GetType().FullName);
 
+            if (_strategy is not null && !IsStrategyCompatible(_strategy, data))
+            {
+                _strategy.Dispose();
+                _strategy = null;
+            }
+
             _strategy = _strategy ?? CreateStrategy(data);
             return _strategy.CreateLoadedContent(data);
+        }
+
+        private static bool IsStrategyCompatible(IViewContentStrategy strategy, object data)
+        {
+            return (strategy, data) switch
+            {
+                (ImageViewContentStrategy, ImageViewData) => true,
+                (AnimatedViewContentStrategy, AnimatedViewData) => true,
+                (MediaViewContentStrategy, MediaViewData) => true,
+                (ArchiveViewContentStrategy, ArchiveViewData) => true,
+                (FileViewContentStrategy, FileViewData) => true,
+                (EmptyViewContentStrategy, EmptyViewData) => true,
+                (DummyViewContentStrategy, _) => true,
+                _ => false,
+            };
         }
 
         private IViewContentStrategy CreateStrategy(object data)
