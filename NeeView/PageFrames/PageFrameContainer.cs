@@ -11,6 +11,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Threading;
 
 
 namespace NeeView.PageFrames
@@ -55,8 +56,13 @@ namespace NeeView.PageFrames
         private readonly PageFrameActivity _activity;
         private readonly ViewScrollContext _viewScrollContext;
         private readonly ContentControl _contentControl;
+        private readonly ContentControl _transitionContentControl;
         private IPageFrameContent _content;
+        private IPageFrameContent? _deferredDisposeContent;
+        private DispatcherTimer? _transitionSwapTimer;
         private DoubleAnimation? _fadeAnime;
+
+        private static readonly TimeSpan TransitionSwapDelay = TimeSpan.FromMilliseconds(120);
 
 #if DEBUG
         private readonly TextBlock _textBlock;
@@ -85,6 +91,16 @@ namespace NeeView.PageFrames
             };
             Children.Add(_contentControl);
 
+            _transitionContentControl = new ContentControl()
+            {
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Focusable = false,
+                IsHitTestVisible = false,
+                Visibility = Visibility.Collapsed,
+            };
+            Children.Add(_transitionContentControl);
+
 #if DEBUG
             // [DEV]
             _textBlock = new TextBlock()
@@ -108,7 +124,11 @@ namespace NeeView.PageFrames
             {
                 if (disposing)
                 {
-                    DetachContent();
+                    StopTransitionSwapTimer();
+                    var detached = DetachContent();
+                    detached?.Dispose();
+                    DisposeDeferredContent();
+                    _transitionContentControl.Content = null;
                     CancelFadeAnime();
                 }
 
@@ -347,13 +367,29 @@ namespace NeeView.PageFrames
 
             Debug.Assert(content.Activity == this.Activity);
 
-            DetachContent();
+            DisposeDeferredContent();
+
+            var detached = DetachContent();
+            _deferredDisposeContent = detached;
 
             _content = content;
             _content.TransformChanged += Content_TransformChanged;
             _content.ViewContentChanged += Content_ViewContentChanged;
             _content.ContentSizeChanged += Content_ContentSizeChanged;
-            _contentControl.Content = _content.Content;
+
+            if (_contentControl.Content is null)
+            {
+                _contentControl.Content = _content.Content;
+                _transitionContentControl.Visibility = Visibility.Collapsed;
+                _transitionContentControl.Content = null;
+                _transitionContentControl.Opacity = 1.0;
+            }
+            else
+            {
+                _transitionContentControl.Content = _content.Content;
+                _transitionContentControl.Opacity = 0.0;
+                _transitionContentControl.Visibility = Visibility.Visible;
+            }
 
 #if DEBUG
             _textBlock.Text = _content.FrameRange.ToString();
@@ -367,20 +403,27 @@ namespace NeeView.PageFrames
             {
                 var action = pageFrameContent.ViewContents.Select(e => e.State).Min().ToChangedAction();
                 ViewContentChanged?.Invoke(this, new FrameViewContentChangedEventArgs(action, pageFrameContent, pageFrameContent.ViewContents, pageFrameContent.ViewContentsDirection));
+
+                if (action is ViewContentChangedAction.ContentLoaded or ViewContentChangedAction.ContentFailed)
+                {
+                    EndContentTransition();
+                }
             }
 
             _content.OnAttached();
         }
 
 
-        private void DetachContent()
+        private IPageFrameContent? DetachContent()
         {
-            if (_content is null) return;
-            _content.TransformChanged -= Content_TransformChanged;
-            _content.ViewContentChanged -= Content_ViewContentChanged;
-            _content.ContentSizeChanged -= Content_ContentSizeChanged;
-            _content.OnDetached();
-            _content.Dispose();
+            if (_content is null) return null;
+
+            var oldContent = _content;
+            oldContent.TransformChanged -= Content_TransformChanged;
+            oldContent.ViewContentChanged -= Content_ViewContentChanged;
+            oldContent.ContentSizeChanged -= Content_ContentSizeChanged;
+            oldContent.OnDetached();
+            return oldContent;
         }
 
         private void Content_TransformChanged(object? sender, TransformChangedEventArgs e)
@@ -391,10 +434,72 @@ namespace NeeView.PageFrames
 
         private void Content_ViewContentChanged(object? sender, FrameViewContentChangedEventArgs e)
         {
+            if (e.Action is ViewContentChangedAction.ContentLoaded or ViewContentChangedAction.ContentFailed)
+            {
+                EndContentTransition();
+            }
+
             if (_content is PageFrameContent pageFrameContent)
             {
                 ViewContentChanged?.Invoke(this, e);
             }
+        }
+
+        private void EndContentTransition()
+        {
+            if (_transitionContentControl.Visibility == Visibility.Collapsed)
+            {
+                DisposeDeferredContent();
+                return;
+            }
+
+            StopTransitionSwapTimer();
+            _transitionSwapTimer = new DispatcherTimer(DispatcherPriority.Render)
+            {
+                Interval = TransitionSwapDelay,
+            };
+            _transitionSwapTimer.Tick += (_, _) =>
+            {
+                StopTransitionSwapTimer();
+                CompleteContentTransition();
+            };
+            _transitionSwapTimer.Start();
+        }
+
+        private void CompleteContentTransition()
+        {
+            if (_transitionContentControl.Visibility != Visibility.Collapsed)
+            {
+                _contentControl.Content = _content.Content;
+                _transitionContentControl.Visibility = Visibility.Collapsed;
+                _transitionContentControl.Content = null;
+                _transitionContentControl.Opacity = 1.0;
+            }
+
+            DisposeDeferredContent();
+        }
+
+        private void StopTransitionSwapTimer()
+        {
+            if (_transitionSwapTimer is null)
+            {
+                return;
+            }
+
+            _transitionSwapTimer.Stop();
+            _transitionSwapTimer = null;
+        }
+
+        private void DisposeDeferredContent()
+        {
+            if (_deferredDisposeContent is null)
+            {
+                return;
+            }
+
+            var content = _deferredDisposeContent;
+            _deferredDisposeContent = null;
+            AppDispatcher.UIDispatcher.BeginInvoke(DispatcherPriority.Render, new Action(content.Dispose));
         }
 
         private void Content_ContentSizeChanged(object? sender, EventArgs e)

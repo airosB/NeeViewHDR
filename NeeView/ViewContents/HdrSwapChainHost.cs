@@ -31,6 +31,10 @@ namespace NeeView
 
         private static readonly bool EnableExperimentalShaderPath = IsShaderPathEnabled();
         private const int ParallelConvertThreshold = 512 * 512 * 4;
+        private static readonly object _sharedDeviceLock = new();
+        private static ID3D11Device? _sharedDevice;
+        private static ID3D11DeviceContext? _sharedContext;
+        private static int _sharedDeviceRefCount;
 
         private HwndSource? _source;
         private ID3D11Device? _device;
@@ -50,10 +54,14 @@ namespace NeeView
         private bool _isShaderRenderLogged;
         private bool _useHdr10Output;
         private bool _applySdrToneMap;
+        private ColorSpaceApplyResult _lastColorSpaceApplyResult = ColorSpaceApplyResult.None;
         private float _paperWhiteNits = 80.0f;
         private bool _preferHdrPresentation = true;
         private bool? _swapChainHdrPreference;
+        private bool _hasPresentedFrame;
         private bool _disposed;
+
+        public event EventHandler? FirstFramePresented;
 
         private static bool IsShaderPathEnabled()
         {
@@ -92,6 +100,7 @@ namespace NeeView
             };
 
             _source = new HwndSource(parameters);
+            _hasPresentedFrame = false;
             InitializeDevice();
             InitializeShaderPipeline();
             Trace.WriteLine($"HDRDBG: BuildWindowCore completed hwnd=0x{_source.Handle.ToInt64():X}, shaderAvailable={_isShaderPipelineAvailable}");
@@ -101,6 +110,7 @@ namespace NeeView
         protected override void DestroyWindowCore(HandleRef hwnd)
         {
             Trace.WriteLine($"HDRDBG: DestroyWindowCore hwnd=0x{hwnd.Handle.ToInt64():X}");
+            _hasPresentedFrame = false;
             ReleaseDevice();
             _source?.Dispose();
             _source = null;
@@ -108,16 +118,17 @@ namespace NeeView
 
         public void PresentBitmap(BitmapSource bitmap, Int32Rect? sourceRect = null, bool preferHdrPresentation = true)
         {
+            _currentBitmap = bitmap;
+            _currentSourceRect = sourceRect;
+            _preferHdrPresentation = preferHdrPresentation;
+
             if (_disposed || _source is null || _device is null || _context is null)
             {
                 Trace.WriteLine($"HDRDBG: PresentBitmap skipped disposed={_disposed}, sourceNull={_source is null}, deviceNull={_device is null}, contextNull={_context is null}");
                 return;
             }
 
-            _preferHdrPresentation = preferHdrPresentation;
             Trace.WriteLine($"HDRDBG: PresentBitmap request size={bitmap.PixelWidth}x{bitmap.PixelHeight}, format={bitmap.Format}, sourceRect={sourceRect?.ToString() ?? "null"}, preferHdr={_preferHdrPresentation}");
-            _currentBitmap = bitmap;
-            _currentSourceRect = sourceRect;
             PresentCurrentBitmap();
         }
 
@@ -188,6 +199,31 @@ namespace NeeView
             }
 
             _swapChain.Present(1, PresentFlags.None);
+            if (!_hasPresentedFrame)
+            {
+                var isReadyToShow = IsReadyToShowFirstFrame();
+                if (isReadyToShow)
+                {
+                    _hasPresentedFrame = true;
+                    Trace.WriteLine($"HDRDBG: FirstFramePresented result={_lastColorSpaceApplyResult}, preferHdr={_preferHdrPresentation}");
+                    FirstFramePresented?.Invoke(this, EventArgs.Empty);
+                }
+                else
+                {
+                    Trace.WriteLine($"HDRDBG: FirstFramePresented deferred result={_lastColorSpaceApplyResult}, preferHdr={_preferHdrPresentation}");
+                }
+            }
+        }
+
+        private bool IsReadyToShowFirstFrame()
+        {
+            if (!_preferHdrPresentation)
+            {
+                return true;
+            }
+
+            return _lastColorSpaceApplyResult == ColorSpaceApplyResult.Hdr10
+                || _lastColorSpaceApplyResult == ColorSpaceApplyResult.HdrScRgb;
         }
 
         private bool TryRenderWithShader(ID3D11Texture2D backBuffer, Int32Rect? sourceRect, int sourceWidth, int sourceHeight, int presentWidth, int presentHeight)
@@ -508,7 +544,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                     if (_swapChainHdrPreference != _preferHdrPresentation)
                     {
                         Trace.WriteLine($"HDRDBG: Reuse swapchain and update colorspace. preferHdr={_preferHdrPresentation}");
-                        _ = TrySetColorSpace(_swapChain);
+                        _lastColorSpaceApplyResult = TrySetColorSpace(_swapChain);
                         _swapChainHdrPreference = _preferHdrPresentation;
                     }
                     else
@@ -546,6 +582,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             Trace.WriteLine($"HDR: SwapChain created. format={desiredFormat}, size={width}x{height}");
 
             var colorSpaceResult = TrySetColorSpace(_swapChain);
+            _lastColorSpaceApplyResult = colorSpaceResult;
             _swapChainHdrPreference = _preferHdrPresentation;
             if (desiredFormat == Format.R10G10B10A2_UNorm
                 && colorSpaceResult != ColorSpaceApplyResult.Hdr10
@@ -561,6 +598,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 Trace.WriteLine($"HDR: SwapChain recreated. format={swapChainDesc.Format}, size={width}x{height}");
 
                 var retryResult = TrySetColorSpace(_swapChain);
+                _lastColorSpaceApplyResult = retryResult;
                 _swapChainHdrPreference = _preferHdrPresentation;
                 Trace.WriteLine($"HDR: SwapChain fallback result={retryResult}");
 
@@ -774,17 +812,36 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
         private void InitializeDevice()
         {
-            var result = D3D11CreateDevice(
-                null,
-                DriverType.Hardware,
-                DeviceCreationFlags.BgraSupport,
-                Array.Empty<FeatureLevel>(),
-                out _device,
-                out _context);
-
-            if (result.Failure)
+            lock (_sharedDeviceLock)
             {
-                ReleaseDevice();
+                if (_sharedDevice is null || _sharedContext is null)
+                {
+                    ID3D11Device? device;
+                    ID3D11DeviceContext? context;
+                    var result = D3D11CreateDevice(
+                        null,
+                        DriverType.Hardware,
+                        DeviceCreationFlags.BgraSupport,
+                        Array.Empty<FeatureLevel>(),
+                        out device,
+                        out context);
+
+                    if (result.Failure || device is null || context is null)
+                    {
+                        device?.Dispose();
+                        context?.Dispose();
+                        _device = null;
+                        _context = null;
+                        return;
+                    }
+
+                    _sharedDevice = device;
+                    _sharedContext = context;
+                }
+
+                _sharedDeviceRefCount++;
+                _device = _sharedDevice;
+                _context = _sharedContext;
             }
         }
 
@@ -814,14 +871,29 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             _isShaderRenderLogged = false;
             _useHdr10Output = false;
             _applySdrToneMap = false;
+            _lastColorSpaceApplyResult = ColorSpaceApplyResult.None;
             _paperWhiteNits = 80.0f;
             _preferHdrPresentation = true;
             _swapChainHdrPreference = null;
 
-            _context?.Dispose();
-            _context = null;
-            _device?.Dispose();
-            _device = null;
+            lock (_sharedDeviceLock)
+            {
+                if (_device is not null)
+                {
+                    _sharedDeviceRefCount = Math.Max(0, _sharedDeviceRefCount - 1);
+                }
+
+                _context = null;
+                _device = null;
+
+                if (_sharedDeviceRefCount == 0)
+                {
+                    _sharedContext?.Dispose();
+                    _sharedContext = null;
+                    _sharedDevice?.Dispose();
+                    _sharedDevice = null;
+                }
+            }
         }
 
         protected override void Dispose(bool disposing)
