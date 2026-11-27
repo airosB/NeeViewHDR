@@ -14,6 +14,9 @@ namespace NeeView
     /// </summary>
     public class HdrSwapChainImageContentControl : ImageContentControl
     {
+        private static readonly object _transitionFallbackLock = new();
+        private static ImageSource? _lastTransitionFallbackImageSource;
+
         private BitmapSource? _bitmapSource;
         private Rect _viewbox;
         private HdrSwapChainHost? _host;
@@ -44,11 +47,13 @@ namespace NeeView
             _viewbox = viewbox;
             Trace.WriteLine($"HDRDBG: HdrSwapChainImageContentControl.CreateTarget size={bitmap.PixelWidth}x{bitmap.PixelHeight}, format={bitmap.Format}, viewbox={viewbox}, preferHdr={initialPreferHdrPresentation}");
 
+            var transitionFallbackImage = GetTransitionFallbackImage(bitmap);
+
             _fallbackRectangle = new Rectangle()
             {
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 VerticalAlignment = VerticalAlignment.Stretch,
-                Fill = BrushImageContentTools.CreateImageBrush(CreateFallbackImageSource(bitmap), viewbox, Stretch.Fill),
+                Fill = BrushImageContentTools.CreateImageBrush(transitionFallbackImage, viewbox, Stretch.Fill),
             };
 
             _host = new HdrSwapChainHost();
@@ -77,7 +82,9 @@ namespace NeeView
             root.Children.Add(_fallbackRectangle);
             root.Children.Add(_host);
 
-            return new TargetElement(root, _fallbackRectangle);
+            // The fallback can intentionally keep the previous frame and may have
+            // different dimensions than the current image. Do not use it as scaling target.
+            return new TargetElement(root, root);
         }
 
         public void UpdateImage(BitmapSource bitmapSource, Rect viewbox, bool preferHdrPresentation)
@@ -85,12 +92,29 @@ namespace NeeView
             _bitmapSource = bitmapSource;
             _viewbox = viewbox;
             _preferHdrPresentation = preferHdrPresentation;
-            if (_fallbackRectangle is not null)
-            {
-                _fallbackRectangle.Fill = BrushImageContentTools.CreateImageBrush(CreateFallbackImageSource(bitmapSource), viewbox, Stretch.Fill);
-            }
+            // Keep showing the previous frame until the host presents the next HDR frame.
+            StoreTransitionFallbackImage(bitmapSource);
             Trace.WriteLine($"HDRDBG: HdrSwapChainImageContentControl.UpdateImage size={bitmapSource.PixelWidth}x{bitmapSource.PixelHeight}, format={bitmapSource.Format}, viewbox={viewbox}, preferHdr={_preferHdrPresentation}");
             PresentCurrentBitmap();
+        }
+
+        private static ImageSource GetTransitionFallbackImage(BitmapSource currentBitmap)
+        {
+            lock (_transitionFallbackLock)
+            {
+                var nextFallback = CreateFallbackImageSource(currentBitmap);
+                var fallbackToShow = _lastTransitionFallbackImageSource ?? nextFallback;
+                _lastTransitionFallbackImageSource = nextFallback;
+                return fallbackToShow;
+            }
+        }
+
+        private static void StoreTransitionFallbackImage(BitmapSource bitmap)
+        {
+            lock (_transitionFallbackLock)
+            {
+                _lastTransitionFallbackImageSource = CreateFallbackImageSource(bitmap);
+            }
         }
 
         private static ImageSource CreateFallbackImageSource(BitmapSource bitmapSource)
