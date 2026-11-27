@@ -51,6 +51,8 @@ namespace NeeView
         private bool _useHdr10Output;
         private bool _applySdrToneMap;
         private float _paperWhiteNits = 80.0f;
+        private bool _preferHdrPresentation = true;
+        private bool? _swapChainHdrPreference;
         private bool _disposed;
 
         private static bool IsShaderPathEnabled()
@@ -80,6 +82,7 @@ namespace NeeView
 
         protected override HandleRef BuildWindowCore(HandleRef hwndParent)
         {
+            Trace.WriteLine($"HDRDBG: BuildWindowCore actual={ActualWidth:0.##}x{ActualHeight:0.##}, parent=0x{hwndParent.Handle.ToInt64():X}");
             var parameters = new HwndSourceParameters("NeeViewHdrSwapChainHost")
             {
                 ParentWindow = hwndParent.Handle,
@@ -91,23 +94,28 @@ namespace NeeView
             _source = new HwndSource(parameters);
             InitializeDevice();
             InitializeShaderPipeline();
+            Trace.WriteLine($"HDRDBG: BuildWindowCore completed hwnd=0x{_source.Handle.ToInt64():X}, shaderAvailable={_isShaderPipelineAvailable}");
             return new HandleRef(this, _source.Handle);
         }
 
         protected override void DestroyWindowCore(HandleRef hwnd)
         {
+            Trace.WriteLine($"HDRDBG: DestroyWindowCore hwnd=0x{hwnd.Handle.ToInt64():X}");
             ReleaseDevice();
             _source?.Dispose();
             _source = null;
         }
 
-        public void PresentBitmap(BitmapSource bitmap, Int32Rect? sourceRect = null)
+        public void PresentBitmap(BitmapSource bitmap, Int32Rect? sourceRect = null, bool preferHdrPresentation = true)
         {
             if (_disposed || _source is null || _device is null || _context is null)
             {
+                Trace.WriteLine($"HDRDBG: PresentBitmap skipped disposed={_disposed}, sourceNull={_source is null}, deviceNull={_device is null}, contextNull={_context is null}");
                 return;
             }
 
+            _preferHdrPresentation = preferHdrPresentation;
+            Trace.WriteLine($"HDRDBG: PresentBitmap request size={bitmap.PixelWidth}x{bitmap.PixelHeight}, format={bitmap.Format}, sourceRect={sourceRect?.ToString() ?? "null"}, preferHdr={_preferHdrPresentation}");
             _currentBitmap = bitmap;
             _currentSourceRect = sourceRect;
             PresentCurrentBitmap();
@@ -116,6 +124,7 @@ namespace NeeView
         protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
         {
             base.OnRenderSizeChanged(sizeInfo);
+            Trace.WriteLine($"HDRDBG: OnRenderSizeChanged new={sizeInfo.NewSize.Width:0.##}x{sizeInfo.NewSize.Height:0.##}");
 
             if (_disposed || _source is null)
             {
@@ -133,6 +142,7 @@ namespace NeeView
             var bitmap = _currentBitmap;
             if (bitmap is null || _source is null || _device is null || _context is null)
             {
+                Trace.WriteLine($"HDRDBG: PresentCurrentBitmap skipped bitmapNull={bitmap is null}, sourceNull={_source is null}, deviceNull={_device is null}, contextNull={_context is null}");
                 return;
             }
 
@@ -154,6 +164,7 @@ namespace NeeView
             EnsureSwapChain(presentWidth, presentHeight);
             if (_swapChain is null)
             {
+                Trace.WriteLine("HDRDBG: PresentCurrentBitmap aborted because swapchain is null after EnsureSwapChain.");
                 return;
             }
 
@@ -333,14 +344,16 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
     if (outputParams.z > 0.5)
     {
-        // SDR safety path: compress highlights only when the signal exceeds SDR white.
+        // SDR output path: compress highlights only when the signal exceeds SDR white,
+        // then gamma-encode for G22 SDR swapchain color spaces.
         float peak = max(linear709.r, max(linear709.g, linear709.b));
         if (peak > 1.0)
         {
             linear709 = linear709 / (1.0 + linear709);
         }
 
-        return float4(saturate(linear709), sampled.a);
+        float3 sdrEncoded = pow(saturate(linear709), 1.0 / 2.2);
+        return float4(sdrEncoded, sampled.a);
     }
 
     return sampled;
@@ -481,6 +494,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         {
             if (_source is null || _device is null)
             {
+                Trace.WriteLine($"HDRDBG: EnsureSwapChain skipped sourceNull={_source is null}, deviceNull={_device is null}");
                 return;
             }
 
@@ -491,9 +505,20 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 var desc = _swapChain.Description1;
                 if (desc.Width == (uint)width && desc.Height == (uint)height && desc.Format == desiredFormat)
                 {
+                    if (_swapChainHdrPreference != _preferHdrPresentation)
+                    {
+                        Trace.WriteLine($"HDRDBG: Reuse swapchain and update colorspace. preferHdr={_preferHdrPresentation}");
+                        _ = TrySetColorSpace(_swapChain);
+                        _swapChainHdrPreference = _preferHdrPresentation;
+                    }
+                    else
+                    {
+                        Trace.WriteLine($"HDRDBG: Reuse swapchain format={desc.Format}, size={desc.Width}x{desc.Height}");
+                    }
                     return;
                 }
 
+                Trace.WriteLine($"HDRDBG: Recreate swapchain old={desc.Format}:{desc.Width}x{desc.Height} -> new={desiredFormat}:{width}x{height}");
                 _swapChain.Dispose();
                 _swapChain = null;
             }
@@ -521,6 +546,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             Trace.WriteLine($"HDR: SwapChain created. format={desiredFormat}, size={width}x{height}");
 
             var colorSpaceResult = TrySetColorSpace(_swapChain);
+            _swapChainHdrPreference = _preferHdrPresentation;
             if (desiredFormat == Format.R10G10B10A2_UNorm
                 && colorSpaceResult != ColorSpaceApplyResult.Hdr10
                 && colorSpaceResult != ColorSpaceApplyResult.HdrScRgb)
@@ -535,6 +561,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 Trace.WriteLine($"HDR: SwapChain recreated. format={swapChainDesc.Format}, size={width}x{height}");
 
                 var retryResult = TrySetColorSpace(_swapChain);
+                _swapChainHdrPreference = _preferHdrPresentation;
                 Trace.WriteLine($"HDR: SwapChain fallback result={retryResult}");
 
             }
@@ -567,8 +594,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 }
 
                 var profile = HdrDisplayEnvironment.GetCurrentProfile();
+                var isHdrPresentationActive = _preferHdrPresentation && profile.IsAdvancedColorEnabled;
                 var hdr10ColorSpace = ColorSpaceType.RgbFullG2084NoneP2020;
-                var scrgbColorSpace = profile.IsAdvancedColorEnabled
+                var scrgbColorSpace = isHdrPresentationActive
                     ? ColorSpaceType.RgbFullG10NoneP709
                     : ColorSpaceType.RgbFullG22NoneP709;
                 var swapChainFormat = swapChain.Description1.Format;
@@ -577,7 +605,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 if (TryGetOutputDescription(swapChain, out var outputDescription))
                 {
                     var outputIsHdr = IsHdrOutputColorSpace(outputDescription.ColorSpace);
-                    if (!outputIsHdr)
+                    if (!outputIsHdr || !isHdrPresentationActive)
                     {
                         _applySdrToneMap = true;
                     }
@@ -585,14 +613,14 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                     Trace.WriteLine($"HDR: Output info colorspace={outputDescription.ColorSpace}, bits={outputDescription.BitsPerColor}, maxNits={outputDescription.MaxLuminance:F1}, minNits={outputDescription.MinLuminance:F4}");
                 }
 
-                if (profile.IsAdvancedColorEnabled && swapChainFormat == Format.R10G10B10A2_UNorm)
+                if (isHdrPresentationActive && swapChainFormat == Format.R10G10B10A2_UNorm)
                 {
                     if (TryApplyHdr10ColorSpace(swapChain3, swapChain, profile, hdr10ColorSpace))
                     {
                         return ColorSpaceApplyResult.Hdr10;
                     }
                 }
-                else if (profile.IsAdvancedColorEnabled && _isShaderPipelineAvailable)
+                else if (isHdrPresentationActive && _isShaderPipelineAvailable)
                 {
                     Trace.WriteLine($"HDR: Skip HDR10 colorspace trial because swapchain format={swapChainFormat} is not HDR10 format.");
                 }
@@ -787,6 +815,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             _useHdr10Output = false;
             _applySdrToneMap = false;
             _paperWhiteNits = 80.0f;
+            _preferHdrPresentation = true;
+            _swapChainHdrPreference = null;
 
             _context?.Dispose();
             _context = null;

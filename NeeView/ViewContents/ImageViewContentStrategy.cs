@@ -3,6 +3,7 @@
 using NeeLaboratory.Generators;
 using System;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Windows;
 using System.Windows.Media;
@@ -80,26 +81,67 @@ namespace NeeView
 
             lock (_lock)
             {
-                _imageControl?.Dispose();
-                _imageControl = null;
-
+                var inputBitmap = viewData.ImageSource as BitmapSource;
                 var useTrueHdrSwapChain = ShouldUseTrueHdrSwapChain(viewData.ImageSource);
                 var presentationImageSource = GetSafePresentationImageSource(viewData.ImageSource, useTrueHdrSwapChain);
+                var viewbox = _viewContent.Element.ViewSizeCalculator.GetViewBox();
+                var presentBitmap = presentationImageSource as BitmapSource;
+                Trace.WriteLine(
+                    $"HDRDBG: CreateLoadedContent page={_viewContent.Page}, currentControl={_imageControl?.GetType().Name ?? "null"}, " +
+                    $"input={inputBitmap?.Format.ToString() ?? viewData.ImageSource.GetType().Name}, present={presentBitmap?.Format.ToString() ?? presentationImageSource.GetType().Name}, " +
+                    $"useTrueHdrSwapChain={useTrueHdrSwapChain}, hdrToggle={Config.Current.Image.Standard.IsHdrDisplayEnabled}, " +
+                    $"viewbox={viewbox}");
+
+                if (_imageControl is HdrSwapChainImageContentControl
+                    && !Config.Current.Image.Standard.IsHdrDisplayEnabled
+                    && inputBitmap is not null
+                    && inputBitmap.Format == PixelFormats.Rgba128Float)
+                {
+                    // Skip transitional SDR-clipped frame while waiting for reload without gain map.
+                    Trace.WriteLine(
+                        $"HDRDBG: Skip transitional frame. Keep HDR control id={RuntimeHelpers.GetHashCode(_imageControl)}, " +
+                        $"incoming={inputBitmap.Format}, size={inputBitmap.PixelWidth}x{inputBitmap.PixelHeight}");
+                    return _imageControl;
+                }
+
+                if (_imageControl is HdrSwapChainImageContentControl existingHdrControl
+                    && presentationImageSource is BitmapSource nextBitmap)
+                {
+                    var reuseReason = useTrueHdrSwapChain ? "true-hdr" : "sdr-on-existing-hdr-host";
+                    Trace.WriteLine(
+                        $"HDRDBG: Reuse HDR control({reuseReason}) id={RuntimeHelpers.GetHashCode(existingHdrControl)}, " +
+                        $"bitmap={nextBitmap.PixelWidth}x{nextBitmap.PixelHeight}, format={nextBitmap.Format}");
+                    existingHdrControl.UpdateImage(nextBitmap, viewbox, useTrueHdrSwapChain);
+                    return existingHdrControl;
+                }
+
+                Trace.WriteLine($"HDRDBG: Recreate control. old={_imageControl?.GetType().Name ?? "null"}, useTrueHdrSwapChain={useTrueHdrSwapChain}");
+                var oldControl = _imageControl;
+                ImageContentControl nextControl;
 
                 if (presentationImageSource is DrawingImage)
                 {
-                    _imageControl = new CropImageContentControl(_viewContent.Element, presentationImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
+                    nextControl = new CropImageContentControl(_viewContent.Element, presentationImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
                 }
                 else if (useTrueHdrSwapChain)
                 {
                     Trace.WriteLine("HDR: Use true HDR swap-chain presentation path.");
-                    _imageControl = new HdrSwapChainImageContentControl(_viewContent.Element, presentationImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
+                    nextControl = new HdrSwapChainImageContentControl(_viewContent.Element, presentationImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource, true);
                 }
                 else
                 {
-                    _imageControl = new BrushImageContentControl(_viewContent.Element, presentationImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
+                    nextControl = new BrushImageContentControl(_viewContent.Element, presentationImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
                 }
+                _imageControl = nextControl;
+                Trace.WriteLine($"HDRDBG: New control={_imageControl.GetType().Name}, id={RuntimeHelpers.GetHashCode(_imageControl)}");
                 _imageControl.ScalingMode = ScalingMode;
+
+                if (oldControl is not null && !ReferenceEquals(oldControl, _imageControl))
+                {
+                    Trace.WriteLine($"HDRDBG: Schedule async dispose old control={oldControl.GetType().Name}, id={RuntimeHelpers.GetHashCode(oldControl)}");
+                    AppDispatcher.BeginInvoke(oldControl.Dispose);
+                }
+
                 return _imageControl;
             }
         }

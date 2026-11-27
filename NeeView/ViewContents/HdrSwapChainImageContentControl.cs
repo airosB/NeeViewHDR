@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -14,10 +15,13 @@ namespace NeeView
     {
         private BitmapSource? _bitmapSource;
         private Rect _viewbox;
+        private HdrSwapChainHost? _host;
+        private bool _preferHdrPresentation;
 
-        public HdrSwapChainImageContentControl(PageFrameElement source, ImageSource image, ViewContentSize contentSize, PageBackgroundSource backgroundSource)
+        public HdrSwapChainImageContentControl(PageFrameElement source, ImageSource image, ViewContentSize contentSize, PageBackgroundSource backgroundSource, bool preferHdrPresentation)
             : base(source, image, contentSize, backgroundSource)
         {
+            _preferHdrPresentation = preferHdrPresentation;
         }
 
         protected override TargetElement CreateTarget(ImageSource imageSource, Rect viewbox)
@@ -30,17 +34,37 @@ namespace NeeView
 
             _bitmapSource = bitmap;
             _viewbox = viewbox;
+            Trace.WriteLine($"HDRDBG: HdrSwapChainImageContentControl.CreateTarget size={bitmap.PixelWidth}x{bitmap.PixelHeight}, format={bitmap.Format}, viewbox={viewbox}, preferHdr={_preferHdrPresentation}");
 
-            var host = new HdrSwapChainHost();
-            host.Loaded += (_, _) =>
+            _host = new HdrSwapChainHost();
+            _host.Loaded += (_, _) =>
             {
-                if (_bitmapSource is not null)
-                {
-                    host.PresentBitmap(_bitmapSource, CreatePresentationSourceRect(_bitmapSource));
-                }
+                Trace.WriteLine("HDRDBG: HdrSwapChainHost loaded. PresentCurrentBitmap() invoked.");
+                PresentCurrentBitmap();
             };
 
-            return new TargetElement(host, host);
+            return new TargetElement(_host, _host);
+        }
+
+        public void UpdateImage(BitmapSource bitmapSource, Rect viewbox, bool preferHdrPresentation)
+        {
+            _bitmapSource = bitmapSource;
+            _viewbox = viewbox;
+            _preferHdrPresentation = preferHdrPresentation;
+            Trace.WriteLine($"HDRDBG: HdrSwapChainImageContentControl.UpdateImage size={bitmapSource.PixelWidth}x{bitmapSource.PixelHeight}, format={bitmapSource.Format}, viewbox={viewbox}, preferHdr={_preferHdrPresentation}");
+            PresentCurrentBitmap();
+        }
+
+        private void PresentCurrentBitmap()
+        {
+            if (_host is null || _bitmapSource is null)
+            {
+                Trace.WriteLine($"HDRDBG: PresentCurrentBitmap skipped. hostNull={_host is null}, bitmapNull={_bitmapSource is null}");
+                return;
+            }
+
+            Trace.WriteLine($"HDRDBG: PresentCurrentBitmap forward to host. size={_bitmapSource.PixelWidth}x{_bitmapSource.PixelHeight}, format={_bitmapSource.Format}");
+            _host.PresentBitmap(_bitmapSource, CreatePresentationSourceRect(_bitmapSource), _preferHdrPresentation);
         }
 
         private Int32Rect? CreatePresentationSourceRect(BitmapSource bitmap)
@@ -92,16 +116,9 @@ namespace NeeView
         {
             if (disposing)
             {
-                if (this.Content is Grid grid)
-                {
-                    foreach (var child in grid.Children)
-                    {
-                        if (child is HdrSwapChainHost host)
-                        {
-                            host.Dispose();
-                        }
-                    }
-                }
+                Trace.WriteLine("HDRDBG: HdrSwapChainImageContentControl.Dispose");
+                _host?.Dispose();
+                _host = null;
             }
 
             base.Dispose(disposing);
