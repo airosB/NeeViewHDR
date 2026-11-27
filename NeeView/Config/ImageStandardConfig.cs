@@ -13,6 +13,7 @@ namespace NeeView
         [DefaultEquality] private bool _isAnimatedGifEnabled = true;
         [DefaultEquality] private bool _isAnimatedPngEnabled = true;
         [DefaultEquality] private bool _isAnimatedWebpEnabled = true;
+        [DefaultEquality] private bool _isHdrDisplayEnabled = true;
         [DefaultEquality] private bool _isAllFileSupported;
         [IgnoreEquality] private FileTypeCollection? _supportFileTypes = null;
         [DefaultEquality] private FileTypeCollection _supportFileTypesAdd = new();
@@ -80,6 +81,14 @@ namespace NeeView
         {
             get { return _isAnimatedWebpEnabled; }
             set { SetProperty(ref _isAnimatedWebpEnabled, value); }
+        }
+
+        // Ultra HDRゲインマップを使ってHDR表示する
+        [PropertyMember]
+        public bool IsHdrDisplayEnabled
+        {
+            get { return _isHdrDisplayEnabled; }
+            set { SetProperty(ref _isHdrDisplayEnabled, value); }
         }
 
         // サポート外ファイル有効のときに、すべてのファイルを画像とみなす

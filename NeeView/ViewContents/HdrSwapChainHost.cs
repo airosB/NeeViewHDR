@@ -1,0 +1,832 @@
+using System;
+using System.Buffers;
+using System.Diagnostics;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media.Imaging;
+using Vortice.D3DCompiler;
+using Vortice.Direct3D;
+using Vortice.Direct3D11;
+using Vortice.DXGI;
+using Vortice.Mathematics;
+using static Vortice.Direct3D11.D3D11;
+
+namespace NeeView
+{
+    /// <summary>
+    /// 実験用: DXGI スワップチェーンで HDR 向け浮動小数点画像を提示するホスト。
+    /// </summary>
+    internal sealed class HdrSwapChainHost : HwndHost
+    {
+        private enum ColorSpaceApplyResult
+        {
+            None,
+            Sdr,
+            HdrScRgb,
+            Hdr10,
+        }
+
+        private static readonly bool EnableExperimentalShaderPath = IsShaderPathEnabled();
+        private static readonly bool ForceHdrOutput = IsForceHdrOutputEnabled();
+        private const int ParallelConvertThreshold = 512 * 512 * 4;
+
+        private HwndSource? _source;
+        private ID3D11Device? _device;
+        private ID3D11DeviceContext? _context;
+        private IDXGISwapChain1? _swapChain;
+        private ID3D11Texture2D? _sourceTexture;
+        private ID3D11ShaderResourceView? _sourceShaderResourceView;
+        private BitmapSource? _sourceTextureBitmapRef;
+        private BitmapSource? _currentBitmap;
+        private Int32Rect? _currentSourceRect;
+
+        private ID3D11VertexShader? _vertexShader;
+        private ID3D11PixelShader? _pixelShader;
+        private ID3D11Buffer? _pixelConstantBuffer;
+        private ID3D11SamplerState? _samplerState;
+        private bool _isShaderPipelineAvailable;
+        private bool _isShaderRenderLogged;
+        private bool _useHdr10Output;
+        private float _paperWhiteNits = 80.0f;
+        private float _displayMaxLuminanceNits = 1000.0f;
+        private bool _disposed;
+
+        private static bool IsShaderPathEnabled()
+        {
+            // Kill switch for emergency fallback without rebuild.
+            var env = System.Environment.GetEnvironmentVariable("NEEVIEW_HDR_DISABLE_SHADER_PATH");
+            if (string.Equals(env, "1", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(env, "true", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (AppContext.TryGetSwitch("NeeView.HdrDisableShaderPath", out var disabled) && disabled)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool IsForceHdrOutputEnabled()
+        {
+            var env = System.Environment.GetEnvironmentVariable("NEEVIEW_HDR_FORCE_OUTPUT");
+            if (string.Equals(env, "1", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(env, "true", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (AppContext.TryGetSwitch("NeeView.HdrForceOutput", out var enabled) && enabled)
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PixelShaderConstants
+        {
+            public Vector4 UvRect;
+            public Vector4 OutputParams;
+        }
+
+        protected override HandleRef BuildWindowCore(HandleRef hwndParent)
+        {
+            var parameters = new HwndSourceParameters("NeeViewHdrSwapChainHost")
+            {
+                ParentWindow = hwndParent.Handle,
+                WindowStyle = unchecked((int)(0x40000000 | 0x10000000)), // WS_CHILD | WS_VISIBLE
+                Width = Math.Max(1, (int)Math.Ceiling(ActualWidth)),
+                Height = Math.Max(1, (int)Math.Ceiling(ActualHeight)),
+            };
+
+            _source = new HwndSource(parameters);
+            InitializeDevice();
+            InitializeShaderPipeline();
+            if (ForceHdrOutput)
+            {
+                Trace.WriteLine("HDR: FORCE output mode enabled (NEEVIEW_HDR_FORCE_OUTPUT). SDR fallback is suppressed.");
+            }
+            return new HandleRef(this, _source.Handle);
+        }
+
+        protected override void DestroyWindowCore(HandleRef hwnd)
+        {
+            ReleaseDevice();
+            _source?.Dispose();
+            _source = null;
+        }
+
+        public void PresentBitmap(BitmapSource bitmap, Int32Rect? sourceRect = null)
+        {
+            if (_disposed || _source is null || _device is null || _context is null)
+            {
+                return;
+            }
+
+            _currentBitmap = bitmap;
+            _currentSourceRect = sourceRect;
+            PresentCurrentBitmap();
+        }
+
+        protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
+        {
+            base.OnRenderSizeChanged(sizeInfo);
+
+            if (_disposed || _source is null)
+            {
+                return;
+            }
+
+            if (_currentBitmap is not null)
+            {
+                PresentCurrentBitmap();
+            }
+        }
+
+        private void PresentCurrentBitmap()
+        {
+            var bitmap = _currentBitmap;
+            if (bitmap is null || _source is null || _device is null || _context is null)
+            {
+                return;
+            }
+
+            if (bitmap.PixelWidth <= 0 || bitmap.PixelHeight <= 0)
+            {
+                return;
+            }
+
+            EnsureSourceTexture(bitmap);
+            if (_sourceTexture is null)
+            {
+                return;
+            }
+
+            var sourceRect = NormalizeSourceRect(_currentSourceRect, bitmap.PixelWidth, bitmap.PixelHeight);
+            var presentWidth = sourceRect?.Width ?? bitmap.PixelWidth;
+            var presentHeight = sourceRect?.Height ?? bitmap.PixelHeight;
+
+            EnsureSwapChain(presentWidth, presentHeight);
+            if (_swapChain is null)
+            {
+                return;
+            }
+
+            using var backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
+            if (_isShaderPipelineAvailable && TryRenderWithShader(backBuffer, sourceRect, bitmap.PixelWidth, bitmap.PixelHeight, presentWidth, presentHeight))
+            {
+                // Shader path rendered.
+            }
+            else
+            {
+                if (sourceRect.HasValue)
+                {
+                    var rect = sourceRect.Value;
+                    var box = new Box(rect.X, rect.Y, 0, rect.X + rect.Width, rect.Y + rect.Height, 1);
+                    _context.CopySubresourceRegion(backBuffer, 0, 0, 0, 0, _sourceTexture, 0, box);
+                }
+                else
+                {
+                    _context.CopyResource(backBuffer, _sourceTexture);
+                }
+            }
+
+            _swapChain.Present(1, PresentFlags.None);
+        }
+
+        private bool TryRenderWithShader(ID3D11Texture2D backBuffer, Int32Rect? sourceRect, int sourceWidth, int sourceHeight, int presentWidth, int presentHeight)
+        {
+            if (_context is null || _device is null || _sourceShaderResourceView is null || _vertexShader is null || _pixelShader is null || _pixelConstantBuffer is null || _samplerState is null)
+            {
+                return false;
+            }
+
+            try
+            {
+                var u0 = 0.0f;
+                var v0 = 0.0f;
+                var u1 = 1.0f;
+                var v1 = 1.0f;
+
+                if (sourceRect.HasValue)
+                {
+                    var rect = sourceRect.Value;
+                    u0 = rect.X / (float)sourceWidth;
+                    v0 = rect.Y / (float)sourceHeight;
+                    u1 = (rect.X + rect.Width) / (float)sourceWidth;
+                    v1 = (rect.Y + rect.Height) / (float)sourceHeight;
+                }
+
+                using var rtv = _device.CreateRenderTargetView(backBuffer, null);
+
+                _context.OMSetRenderTargets(rtv, null);
+                _context.RSSetViewports(new[] { new Viewport(0, 0, presentWidth, presentHeight, 0.0f, 1.0f) });
+                _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+
+                _context.VSSetShader(_vertexShader);
+                _context.PSSetShader(_pixelShader);
+
+                var constants = new PixelShaderConstants()
+                {
+                    UvRect = new Vector4(u0, v0, u1, v1),
+                    OutputParams = new Vector4(_useHdr10Output ? 1.0f : 0.0f, _paperWhiteNits, 0.0f, 0.0f),
+                };
+                _context.UpdateSubresource(in constants, _pixelConstantBuffer, 0, 0, 0, null);
+                _context.PSSetConstantBuffer(0, _pixelConstantBuffer);
+
+                _context.PSSetShaderResource(0, _sourceShaderResourceView);
+                _context.PSSetSamplers(0, new[] { _samplerState });
+                _context.Draw(3, 0);
+
+                // Unbind SRV to avoid lifetime hazards when source texture is recreated.
+                _context.PSSetShaderResources(0, Array.Empty<ID3D11ShaderResourceView>());
+
+                if (!_isShaderRenderLogged)
+                {
+                    _isShaderRenderLogged = true;
+                    Trace.WriteLine("HDR: Shader render succeeded.");
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"HDR: Shader render failed. Fallback to copy path. {ex.Message}");
+                return false;
+            }
+        }
+
+        private void InitializeShaderPipeline()
+        {
+            _isShaderPipelineAvailable = false;
+
+            if (!EnableExperimentalShaderPath)
+            {
+                Trace.WriteLine("HDR: Experimental shader path disabled. Using copy fallback path.");
+                return;
+            }
+
+            if (_device is null)
+            {
+                return;
+            }
+
+            const string vertexShaderSource = @"
+struct PS_INPUT
+{
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+PS_INPUT main(uint vertexId : SV_VertexID)
+{
+    float2 pos;
+    if (vertexId == 0)
+    {
+        pos = float2(-1.0, -1.0);
+    }
+    else if (vertexId == 1)
+    {
+        pos = float2(-1.0, 3.0);
+    }
+    else
+    {
+        pos = float2(3.0, -1.0);
+    }
+
+    PS_INPUT output;
+    output.pos = float4(pos, 0.0, 1.0);
+    output.uv = float2((pos.x + 1.0) * 0.5, 1.0 - (pos.y + 1.0) * 0.5);
+    return output;
+}";
+
+            const string pixelShaderSource = @"
+Texture2D inputTexture : register(t0);
+SamplerState inputSampler : register(s0);
+cbuffer PixelConstants : register(b0)
+{
+    float4 uvRect;
+    float4 outputParams;
+};
+
+float3 Rec709ToRec2020(float3 c)
+{
+    return float3(
+        dot(c, float3(0.6274, 0.3293, 0.0433)),
+        dot(c, float3(0.0691, 0.9195, 0.0114)),
+        dot(c, float3(0.0164, 0.0880, 0.8956)));
+}
+
+float3 LinearNitsToPq(float3 nits)
+{
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 32.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 128.0;
+    const float c3 = 2392.0 / 128.0;
+
+    float3 x = saturate(nits / 10000.0);
+    float3 xm1 = pow(x, m1);
+    float3 num = c1 + c2 * xm1;
+    float3 den = 1.0 + c3 * xm1;
+    return pow(num / den, m2);
+}
+
+float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float2 sampleUv = lerp(uvRect.xy, uvRect.zw, uv);
+    float4 sampled = inputTexture.Sample(inputSampler, sampleUv);
+
+    if (outputParams.x > 0.5)
+    {
+        // Input is linear SDR-relative; map 1.0 to paper-white nits for HDR10 output.
+        float3 linear709 = max(sampled.rgb, 0.0);
+        float paperWhiteNits = max(outputParams.y, 80.0);
+        float3 nits2020 = Rec709ToRec2020(linear709) * paperWhiteNits;
+        return float4(LinearNitsToPq(nits2020), sampled.a);
+    }
+
+    return sampled;
+}";
+
+            try
+            {
+                var vsByteCode = Compiler.Compile(vertexShaderSource, "main", "HdrSwapChainHost_VS", "vs_5_0", ShaderFlags.OptimizationLevel3, EffectFlags.None).ToArray();
+                var psByteCode = Compiler.Compile(pixelShaderSource, "main", "HdrSwapChainHost_PS", "ps_5_0", ShaderFlags.OptimizationLevel3, EffectFlags.None).ToArray();
+
+                _vertexShader = _device.CreateVertexShader(vsByteCode, null);
+                _pixelShader = _device.CreatePixelShader(psByteCode, null);
+
+                var constantBufferDesc = new BufferDescription(
+                    (uint)Marshal.SizeOf<PixelShaderConstants>(),
+                    BindFlags.ConstantBuffer,
+                    ResourceUsage.Default,
+                    CpuAccessFlags.None,
+                    ResourceOptionFlags.None,
+                    0);
+                _pixelConstantBuffer = _device.CreateBuffer(constantBufferDesc, (SubresourceData?)null);
+                _samplerState = _device.CreateSamplerState(SamplerDescription.LinearClamp);
+
+                _isShaderPipelineAvailable = _vertexShader is not null
+                    && _pixelShader is not null
+                    && _pixelConstantBuffer is not null
+                    && _samplerState is not null;
+
+                Trace.WriteLine($"HDR: Shader pipeline initialization result={_isShaderPipelineAvailable}");
+            }
+            catch (Exception ex)
+            {
+                _isShaderPipelineAvailable = false;
+                Trace.WriteLine($"HDR: Shader pipeline initialization failed. {ex.Message}");
+            }
+        }
+
+        private static Int32Rect? NormalizeSourceRect(Int32Rect? rect, int bitmapWidth, int bitmapHeight)
+        {
+            if (!rect.HasValue)
+            {
+                return null;
+            }
+
+            var value = rect.Value;
+            if (value.Width <= 0 || value.Height <= 0)
+            {
+                return null;
+            }
+
+            var x = Math.Clamp(value.X, 0, bitmapWidth - 1);
+            var y = Math.Clamp(value.Y, 0, bitmapHeight - 1);
+            var width = Math.Clamp(value.Width, 1, bitmapWidth - x);
+            var height = Math.Clamp(value.Height, 1, bitmapHeight - y);
+
+            if (x == 0 && y == 0 && width == bitmapWidth && height == bitmapHeight)
+            {
+                return null;
+            }
+
+            return new Int32Rect(x, y, width, height);
+        }
+
+        private void EnsureSourceTexture(BitmapSource bitmap)
+        {
+            if (_device is null)
+            {
+                return;
+            }
+
+            if (ReferenceEquals(_sourceTextureBitmapRef, bitmap) && _sourceTexture is not null)
+            {
+                return;
+            }
+
+            _sourceShaderResourceView?.Dispose();
+            _sourceShaderResourceView = null;
+            _sourceTexture?.Dispose();
+            _sourceTexture = null;
+
+            var source = bitmap.Format == System.Windows.Media.PixelFormats.Rgba128Float
+                ? bitmap
+                : new FormatConvertedBitmap(bitmap, System.Windows.Media.PixelFormats.Rgba128Float, null, 0);
+
+            var pixelCount = source.PixelWidth * source.PixelHeight;
+            var componentCount = pixelCount * 4;
+            var sourceData = ArrayPool<float>.Shared.Rent(componentCount);
+            var halfData = ArrayPool<Half>.Shared.Rent(componentCount);
+            source.CopyPixels(sourceData, source.PixelWidth * sizeof(float) * 4, 0);
+
+            if (componentCount >= ParallelConvertThreshold)
+            {
+                Parallel.For(0, componentCount, i =>
+                {
+                    halfData[i] = (Half)sourceData[i];
+                });
+            }
+            else
+            {
+                for (int i = 0; i < componentCount; i++)
+                {
+                    halfData[i] = (Half)sourceData[i];
+                }
+            }
+
+            var rowPitch = checked((uint)(source.PixelWidth * sizeof(ushort) * 4));
+            var desc = new Texture2DDescription()
+            {
+                Width = checked((uint)source.PixelWidth),
+                Height = checked((uint)source.PixelHeight),
+                ArraySize = 1,
+                MipLevels = 1,
+                Format = Format.R16G16B16A16_Float,
+                SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Default,
+                BindFlags = BindFlags.ShaderResource,
+                CPUAccessFlags = CpuAccessFlags.None,
+                MiscFlags = ResourceOptionFlags.None,
+            };
+
+            var handle = GCHandle.Alloc(halfData, GCHandleType.Pinned);
+            try
+            {
+                var dataBox = new SubresourceData(handle.AddrOfPinnedObject(), rowPitch, rowPitch * (uint)source.PixelHeight);
+                _sourceTexture = _device.CreateTexture2D(desc, new[] { dataBox });
+                _sourceShaderResourceView = _device.CreateShaderResourceView(_sourceTexture, null);
+                _sourceTextureBitmapRef = bitmap;
+            }
+            finally
+            {
+                handle.Free();
+                ArrayPool<float>.Shared.Return(sourceData, clearArray: false);
+                ArrayPool<Half>.Shared.Return(halfData, clearArray: false);
+            }
+        }
+
+        private void EnsureSwapChain(int width, int height)
+        {
+            if (_source is null || _device is null)
+            {
+                return;
+            }
+
+            var desiredFormat = GetDesiredSwapChainFormat();
+
+            if (_swapChain is not null)
+            {
+                var desc = _swapChain.Description1;
+                if (desc.Width == (uint)width && desc.Height == (uint)height && desc.Format == desiredFormat)
+                {
+                    return;
+                }
+
+                _swapChain.Dispose();
+                _swapChain = null;
+            }
+
+            using var dxgiDevice = _device.QueryInterface<IDXGIDevice>();
+            using var adapter = dxgiDevice.GetAdapter();
+            using var factory = adapter.GetParent<IDXGIFactory2>();
+
+            var swapChainDesc = new SwapChainDescription1()
+            {
+                Width = checked((uint)width),
+                Height = checked((uint)height),
+                Format = desiredFormat,
+                Stereo = false,
+                SampleDescription = new SampleDescription(1, 0),
+                BufferUsage = Usage.RenderTargetOutput,
+                BufferCount = 2,
+                Scaling = Scaling.Stretch,
+                SwapEffect = SwapEffect.FlipDiscard,
+                AlphaMode = AlphaMode.Ignore,
+                Flags = SwapChainFlags.None,
+            };
+
+            _swapChain = factory.CreateSwapChainForHwnd(_device, _source.Handle, swapChainDesc);
+            Trace.WriteLine($"HDR: SwapChain created. format={desiredFormat}, size={width}x{height}");
+
+            var colorSpaceResult = TrySetColorSpace(_swapChain);
+            if (desiredFormat == Format.R10G10B10A2_UNorm
+                && colorSpaceResult != ColorSpaceApplyResult.Hdr10
+                && colorSpaceResult != ColorSpaceApplyResult.HdrScRgb)
+            {
+                Trace.WriteLine($"HDR: R10 swapchain did not enter HDR path (result={colorSpaceResult}). Retrying with R16G16B16A16_Float.");
+
+                _swapChain.Dispose();
+                _swapChain = null;
+
+                swapChainDesc.Format = Format.R16G16B16A16_Float;
+                _swapChain = factory.CreateSwapChainForHwnd(_device, _source.Handle, swapChainDesc);
+                Trace.WriteLine($"HDR: SwapChain recreated. format={swapChainDesc.Format}, size={width}x{height}");
+
+                var retryResult = TrySetColorSpace(_swapChain);
+                Trace.WriteLine($"HDR: SwapChain fallback result={retryResult}");
+
+                if (ForceHdrOutput && retryResult != ColorSpaceApplyResult.Hdr10 && retryResult != ColorSpaceApplyResult.HdrScRgb)
+                {
+                    Trace.WriteLine("HDR: FORCE output mode could not establish HDR color space. Presentation may still be SDR-clipped by composition path.");
+                }
+            }
+        }
+
+        private Format GetDesiredSwapChainFormat()
+        {
+            var profile = HdrDisplayEnvironment.GetCurrentProfile();
+
+            // HDR10(PQ) path requires shader conversion and works best with 10-bit UNorm back buffer.
+            if ((profile.IsAdvancedColorEnabled || ForceHdrOutput) && _isShaderPipelineAvailable)
+            {
+                return Format.R10G10B10A2_UNorm;
+            }
+
+            return Format.R16G16B16A16_Float;
+        }
+
+        private ColorSpaceApplyResult TrySetColorSpace(IDXGISwapChain1 swapChain)
+        {
+            _useHdr10Output = false;
+
+            try
+            {
+                using var swapChain3 = swapChain.QueryInterfaceOrNull<IDXGISwapChain3>();
+                if (swapChain3 is null)
+                {
+                    return ColorSpaceApplyResult.None;
+                }
+
+                var profile = HdrDisplayEnvironment.GetCurrentProfile();
+                var hdr10ColorSpace = ColorSpaceType.RgbFullG2084NoneP2020;
+                var scrgbColorSpace = (profile.IsAdvancedColorEnabled || ForceHdrOutput)
+                    ? ColorSpaceType.RgbFullG10NoneP709
+                    : ColorSpaceType.RgbFullG22NoneP709;
+                var swapChainFormat = swapChain.Description1.Format;
+                _paperWhiteNits = MathF.Max(profile.PaperWhiteNits, 80.0f);
+
+                if (TryGetOutputDescription(swapChain, out var outputDescription))
+                {
+                    if (outputDescription.MaxLuminance > 0.0f)
+                    {
+                        _displayMaxLuminanceNits = outputDescription.MaxLuminance;
+                    }
+
+                    if (ForceHdrOutput)
+                    {
+                        // In force mode, push 1.0 white toward panel peak to verify absolute HDR luminance path.
+                        _paperWhiteNits = MathF.Max(_displayMaxLuminanceNits, MathF.Max(profile.PeakBrightnessNits, 400.0f));
+                    }
+
+                    Trace.WriteLine($"HDR: Output info colorspace={outputDescription.ColorSpace}, bits={outputDescription.BitsPerColor}, maxNits={outputDescription.MaxLuminance:F1}, minNits={outputDescription.MinLuminance:F4}");
+                }
+                else if (ForceHdrOutput)
+                {
+                    _paperWhiteNits = MathF.Max(profile.PeakBrightnessNits, 400.0f);
+                }
+
+                if ((profile.IsAdvancedColorEnabled || ForceHdrOutput) && swapChainFormat == Format.R10G10B10A2_UNorm)
+                {
+                    if (TryApplyHdr10ColorSpace(swapChain3, swapChain, profile, hdr10ColorSpace))
+                    {
+                        return ColorSpaceApplyResult.Hdr10;
+                    }
+                }
+                else if ((profile.IsAdvancedColorEnabled || ForceHdrOutput) && _isShaderPipelineAvailable)
+                {
+                    Trace.WriteLine($"HDR: Skip HDR10 colorspace trial because swapchain format={swapChainFormat} is not HDR10 format.");
+                }
+
+                if (TryApplyScRgbColorSpace(swapChain3, swapChain, scrgbColorSpace))
+                {
+                    return (profile.IsAdvancedColorEnabled || ForceHdrOutput)
+                        ? ColorSpaceApplyResult.HdrScRgb
+                        : ColorSpaceApplyResult.Sdr;
+                }
+
+                if (!ForceHdrOutput)
+                {
+                    Trace.WriteLine($"HDR: SwapChain colorspace {scrgbColorSpace} not supported or failed.");
+                }
+                else
+                {
+                    Trace.WriteLine("HDR: FORCE mode: HDR10/scRGB set failed. SDR fallback path is intentionally skipped.");
+                }
+
+                using var resetSwapChain4 = swapChain.QueryInterfaceOrNull<IDXGISwapChain4>();
+                if (resetSwapChain4 is not null)
+                {
+                    var noneMetadata = default(HdrMetadataHdr10);
+                    resetSwapChain4.SetHDRMetaData(HdrMetadataType.None, in noneMetadata);
+                }
+
+                return ColorSpaceApplyResult.None;
+            }
+            catch
+            {
+                // Best effort only.
+                return ColorSpaceApplyResult.None;
+            }
+        }
+
+        private bool TryApplyHdr10ColorSpace(IDXGISwapChain3 swapChain3, IDXGISwapChain1 swapChain, HdrDisplayEnvironment.HdrDisplayProfile profile, ColorSpaceType hdr10ColorSpace)
+        {
+            try
+            {
+                if (!ForceHdrOutput)
+                {
+                    var hdr10Support = swapChain3.CheckColorSpaceSupport(hdr10ColorSpace);
+                    if ((hdr10Support & SwapChainColorSpaceSupportFlags.Present) == 0)
+                    {
+                        Trace.WriteLine($"HDR: HDR10 colorspace not supported. support={hdr10Support}");
+                        return false;
+                    }
+                }
+
+                swapChain3.SetColorSpace1(hdr10ColorSpace);
+
+                using var swapChain4 = swapChain.QueryInterfaceOrNull<IDXGISwapChain4>();
+                if (swapChain4 is not null)
+                {
+                    var metadata = CreateHdr10Metadata(profile);
+                    swapChain4.SetHDRMetaData(HdrMetadataType.Hdr10, in metadata);
+                }
+
+                _useHdr10Output = _isShaderPipelineAvailable;
+                Trace.WriteLine($"HDR: SwapChain colorspace set to {hdr10ColorSpace}, useHdr10Output={_useHdr10Output}, paperWhiteNits={_paperWhiteNits:0.0}, force={ForceHdrOutput}");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"HDR: HDR10 SetColorSpace1 failed. force={ForceHdrOutput}, error={ex.Message}");
+                return false;
+            }
+        }
+
+        private static bool TryApplyScRgbColorSpace(IDXGISwapChain3 swapChain3, IDXGISwapChain1 swapChain, ColorSpaceType scrgbColorSpace)
+        {
+            try
+            {
+                if (!ForceHdrOutput)
+                {
+                    var support = swapChain3.CheckColorSpaceSupport(scrgbColorSpace);
+                    if ((support & SwapChainColorSpaceSupportFlags.Present) == 0)
+                    {
+                        Trace.WriteLine($"HDR: SwapChain colorspace {scrgbColorSpace} not supported for Present. support={support}");
+                        return false;
+                    }
+                }
+
+                swapChain3.SetColorSpace1(scrgbColorSpace);
+                Trace.WriteLine($"HDR: SwapChain colorspace set to {scrgbColorSpace}, force={ForceHdrOutput}");
+
+                using var metadataResetSwapChain4 = swapChain.QueryInterfaceOrNull<IDXGISwapChain4>();
+                if (metadataResetSwapChain4 is not null)
+                {
+                    var noneMetadata = default(HdrMetadataHdr10);
+                    metadataResetSwapChain4.SetHDRMetaData(HdrMetadataType.None, in noneMetadata);
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"HDR: scRGB SetColorSpace1 failed. force={ForceHdrOutput}, error={ex.Message}");
+                return false;
+            }
+        }
+
+        private static bool TryGetOutputDescription(IDXGISwapChain1 swapChain, out OutputDescription1 description)
+        {
+            description = default;
+
+            try
+            {
+                using var output = swapChain.GetContainingOutput();
+                if (output is null)
+                {
+                    return false;
+                }
+
+                using var output6 = output.QueryInterfaceOrNull<IDXGIOutput6>();
+                if (output6 is null)
+                {
+                    return false;
+                }
+
+                description = output6.Description1;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static HdrMetadataHdr10 CreateHdr10Metadata(HdrDisplayEnvironment.HdrDisplayProfile profile)
+        {
+            var metadata = new HdrMetadataHdr10();
+
+            // Rec.2020 primaries, D65 white point in CIE 1931 x,y scaled by 50000.
+            metadata.RedPrimary[0] = 35400;
+            metadata.RedPrimary[1] = 14600;
+            metadata.GreenPrimary[0] = 8500;
+            metadata.GreenPrimary[1] = 39850;
+            metadata.BluePrimary[0] = 6550;
+            metadata.BluePrimary[1] = 2300;
+            metadata.WhitePoint[0] = 15635;
+            metadata.WhitePoint[1] = 16450;
+
+            metadata.MaxMasteringLuminance = (uint)Math.Clamp((int)Math.Round(profile.PeakBrightnessNits), 400, 4000);
+            metadata.MinMasteringLuminance = 50; // 0.005 nits (0.0001 nit units)
+            metadata.MaxContentLightLevel = (ushort)Math.Clamp((int)Math.Round(profile.PeakBrightnessNits), 400, ushort.MaxValue);
+            metadata.MaxFrameAverageLightLevel = (ushort)Math.Clamp((int)Math.Round(profile.PeakBrightnessNits * 0.5f), 200, ushort.MaxValue);
+
+            return metadata;
+        }
+
+        private void InitializeDevice()
+        {
+            var result = D3D11CreateDevice(
+                null,
+                DriverType.Hardware,
+                DeviceCreationFlags.BgraSupport,
+                Array.Empty<FeatureLevel>(),
+                out _device,
+                out _context);
+
+            if (result.Failure)
+            {
+                ReleaseDevice();
+            }
+        }
+
+        private void ReleaseDevice()
+        {
+            _swapChain?.Dispose();
+            _swapChain = null;
+
+            _sourceShaderResourceView?.Dispose();
+            _sourceShaderResourceView = null;
+            _sourceTexture?.Dispose();
+            _sourceTexture = null;
+
+            _sourceTextureBitmapRef = null;
+            _currentBitmap = null;
+            _currentSourceRect = null;
+
+            _pixelConstantBuffer?.Dispose();
+            _pixelConstantBuffer = null;
+            _vertexShader?.Dispose();
+            _vertexShader = null;
+            _pixelShader?.Dispose();
+            _pixelShader = null;
+            _samplerState?.Dispose();
+            _samplerState = null;
+            _isShaderPipelineAvailable = false;
+            _isShaderRenderLogged = false;
+            _useHdr10Output = false;
+            _paperWhiteNits = 80.0f;
+            _displayMaxLuminanceNits = 1000.0f;
+
+            _context?.Dispose();
+            _context = null;
+            _device?.Dispose();
+            _device = null;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            ReleaseDevice();
+            base.Dispose(disposing);
+        }
+    }
+}

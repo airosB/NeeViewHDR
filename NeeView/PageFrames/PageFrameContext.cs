@@ -56,6 +56,7 @@ namespace NeeView.PageFrames
             _disposables.Add(ImageTrimConfig.SubscribePropertyChanged((s, e) => OnPropertyChanged(nameof(ImageTrimConfig))));
             _disposables.Add(ImageDotKeepConfig.SubscribePropertyChanged((s, e) => OnPropertyChanged(nameof(ImageDotKeepConfig))));
             _disposables.Add(_config.Image.Standard.SubscribePropertyChanged(nameof(ImageStandardConfig.IsAspectRatioEnabled), (s, e) => OnPropertyChanged(nameof(IsAspectRatioEnabled))));
+            _disposables.Add(_config.Image.Standard.SubscribePropertyChanged(nameof(ImageStandardConfig.IsHdrDisplayEnabled), (s, e) => OnPropertyChanged(nameof(IsHdrDisplayEnabled))));
             _disposables.Add(() => _viewScrollContext.Clear());
             _disposables.Add(_slideshow.SubscribePropertyChanged(nameof(SlideShow.IsPlaying), SlideShowIsPlayngChanged));
 
@@ -137,6 +138,7 @@ namespace NeeView.PageFrames
         public ImageTrimConfig ImageTrimConfig => _config.ImageTrim;
         public ImageDotKeepConfig ImageDotKeepConfig => _config.ImageDotKeep;
         public bool IsAspectRatioEnabled => _config.Image.Standard.IsAspectRatioEnabled;
+        public bool IsHdrDisplayEnabled => _config.Image.Standard.IsHdrDisplayEnabled;
 
         public TimeSpan ScrollDuration => TimeSpan.FromSeconds(_config.View.ScrollDuration);
 

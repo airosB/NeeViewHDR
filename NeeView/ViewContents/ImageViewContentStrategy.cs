@@ -2,9 +2,11 @@
 
 using NeeLaboratory.Generators;
 using System;
+using System.Diagnostics;
 using System.Threading;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace NeeView
 {
@@ -85,6 +87,11 @@ namespace NeeView
                 {
                     _imageControl = new CropImageContentControl(_viewContent.Element, viewData.ImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
                 }
+                else if (ShouldUseTrueHdrSwapChain(viewData.ImageSource))
+                {
+                    Trace.WriteLine("HDR: Use true HDR swap-chain presentation path.");
+                    _imageControl = new HdrSwapChainImageContentControl(_viewContent.Element, viewData.ImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
+                }
                 else
                 {
                     _imageControl = new BrushImageContentControl(_viewContent.Element, viewData.ImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
@@ -92,6 +99,26 @@ namespace NeeView
                 _imageControl.ScalingMode = ScalingMode;
                 return _imageControl;
             }
+        }
+
+        private static bool ShouldUseTrueHdrSwapChain(ImageSource imageSource)
+        {
+            if (imageSource is not BitmapSource bitmapSource)
+            {
+                return false;
+            }
+
+            if (bitmapSource.Format != PixelFormats.Rgba128Float)
+            {
+                return false;
+            }
+
+            if (!Config.Current.Image.Standard.IsHdrDisplayEnabled)
+            {
+                return false;
+            }
+
+            return TrueHdrPresentationProbe.Capability.IsReadyForSwapChainPath;
         }
 
     }

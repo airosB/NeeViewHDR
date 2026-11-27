@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Media.Imaging;
@@ -29,9 +30,12 @@ namespace NeeView
         /// <returns></returns>
         public BitmapSource CreateBitmapSource(Stream stream, BitmapInfo? info, Size size, BitmapCreateSetting setting, CancellationToken token)
         {
+            var shouldBypassMagicScaler = ShouldBypassMagicScalerForHdr(stream, info, out var bypassReason);
+
             // by MagicScaler
-            if (!size.IsEmpty && setting.Mode == BitmapCreateMode.HighQuality)
+            if (!size.IsEmpty && setting.Mode == BitmapCreateMode.HighQuality && !shouldBypassMagicScaler)
             {
+                Trace.WriteLine($"HDR: MagicScaler enabled. Size={size.Truncate()}, Bpp={info?.BitsPerPixel ?? 0}");
                 try
                 {
                     var pos = stream.Position;
@@ -42,7 +46,7 @@ namespace NeeView
                     catch (Exception ex) when (ex is InvalidDataException || ex is NotSupportedException)
                     {
                         token.ThrowIfCancellationRequested();
-                        Debug.WriteLine("MagicScaler Failed:" + ex.Message);
+                        Trace.WriteLine("MagicScaler Failed:" + ex.Message);
                         stream.Position = pos;
                         return CreateBitmapSourceWithMagicScaler(stream, info, size, setting, token);
                     }
@@ -58,8 +62,12 @@ namespace NeeView
                 catch (Exception ex)
                 {
                     token.ThrowIfCancellationRequested();
-                    Debug.WriteLine("MagicScaler Failed:" + ex.Message);
+                    Trace.WriteLine("MagicScaler Failed:" + ex.Message);
                 }
+            }
+            else if (shouldBypassMagicScaler)
+            {
+                Trace.WriteLine($"HDR: MagicScaler bypassed. Reason={bypassReason}, Size={size.Truncate()}, Bpp={info?.BitsPerPixel ?? 0}");
             }
 
             // by Default
@@ -97,9 +105,12 @@ namespace NeeView
         /// <param name="token"></param>
         public void CreateImage(Stream stream, BitmapInfo? info, Stream outStream, Size size, BitmapImageFormat format, int quality, BitmapCreateSetting setting, CancellationToken token)
         {
+            var shouldBypassMagicScaler = ShouldBypassMagicScalerForHdr(stream, info, out var bypassReason);
+
             // by MagicScaler
-            if (!size.IsEmpty && setting.Mode == BitmapCreateMode.HighQuality)
+            if (!size.IsEmpty && setting.Mode == BitmapCreateMode.HighQuality && !shouldBypassMagicScaler)
             {
+                Trace.WriteLine($"HDR: MagicScaler enabled(CreateImage). Size={size.Truncate()}, Bpp={info?.BitsPerPixel ?? 0}");
                 try
                 {
                     var pos = stream.Position;
@@ -110,7 +121,7 @@ namespace NeeView
                     catch (Exception ex) when (ex is InvalidDataException || ex is NotSupportedException)
                     {
                         token.ThrowIfCancellationRequested();
-                        Debug.WriteLine("MagicScaler Failed:" + ex.Message);
+                        Trace.WriteLine("MagicScaler Failed:" + ex.Message);
                         stream.Position = pos;
                         CreateImageWithMagicScaler(stream, info, outStream, size, format, quality, setting, token);
                     }
@@ -123,8 +134,12 @@ namespace NeeView
                 catch (Exception ex)
                 {
                     token.ThrowIfCancellationRequested();
-                    Debug.WriteLine("MagicScaler Failed:" + ex.Message);
+                    Trace.WriteLine("MagicScaler Failed:" + ex.Message);
                 }
+            }
+            else if (shouldBypassMagicScaler)
+            {
+                Trace.WriteLine($"HDR: MagicScaler bypassed(CreateImage). Reason={bypassReason}, Size={size.Truncate()}, Bpp={info?.BitsPerPixel ?? 0}");
             }
 
             // by Default
@@ -162,6 +177,70 @@ namespace NeeView
             ms.Seek(0, SeekOrigin.Begin);
 
             return ms;
+        }
+
+        private static bool ShouldBypassMagicScalerForHdr(Stream stream, BitmapInfo? info, out string reason)
+        {
+            if (info?.BitsPerPixel > 32)
+            {
+                reason = "BitsPerPixel>32";
+                return true;
+            }
+
+            if (HasUltraHdrGainMapMetadata(stream))
+            {
+                reason = "XMP:hdr-gain-map";
+                return true;
+            }
+
+            reason = "None";
+            return false;
+        }
+
+        private static bool HasUltraHdrGainMapMetadata(Stream stream)
+        {
+            if (!stream.CanSeek)
+            {
+                return false;
+            }
+
+            var marker = "hdr-gain-map";
+            var markerBytes = Encoding.ASCII.GetBytes(marker);
+            var originalPosition = stream.Position;
+
+            try
+            {
+                stream.Seek(0, SeekOrigin.Begin);
+
+                var maxScanBytes = 1024 * 1024; // XMP is expected near the beginning of JPEG metadata.
+                var length = (int)Math.Min(stream.Length, maxScanBytes);
+                if (length <= 0)
+                {
+                    return false;
+                }
+
+                var buffer = new byte[length];
+                var read = stream.Read(buffer, 0, length);
+                if (read <= 0 || read < markerBytes.Length)
+                {
+                    return false;
+                }
+
+                var source = buffer.AsSpan(0, read);
+                for (int i = 0; i <= source.Length - markerBytes.Length; i++)
+                {
+                    if (source.Slice(i, markerBytes.Length).SequenceEqual(markerBytes))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+            finally
+            {
+                stream.Seek(originalPosition, SeekOrigin.Begin);
+            }
         }
     }
 

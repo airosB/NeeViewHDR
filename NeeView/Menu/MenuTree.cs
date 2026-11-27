@@ -138,6 +138,7 @@ namespace NeeView
                     new TreeListNode<MenuElement>(new CommandMenuElement() { CommandName = "ToggleStretchAllowScaleDown" }),
                     new TreeListNode<MenuElement>(new SeparatorMenuElement()),
                     new TreeListNode<MenuElement>(new CommandMenuElement() { CommandName = "ToggleNearestNeighbor" }),
+                    new TreeListNode<MenuElement>(new CommandMenuElement() { CommandName = "ToggleHdrDisplay" }),
                     new TreeListNode<MenuElement>(new SeparatorMenuElement()),
                     new TreeListNode<MenuElement>(new CommandMenuElement() { CommandName = "SetBackgroundBlack" }),
                     new TreeListNode<MenuElement>(new CommandMenuElement() { CommandName = "SetBackgroundWhite" }),

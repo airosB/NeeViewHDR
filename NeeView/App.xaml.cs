@@ -73,6 +73,18 @@ namespace NeeView
         /// </summary>
         public AppSequence Sequence { get; } = new();
 
+        private static string BuildConfiguration
+        {
+            get
+            {
+#if DEBUG
+                return "Debug";
+#else
+                return "Release";
+#endif
+            }
+        }
+
 
         /// <summary>
         /// Startup
@@ -110,6 +122,7 @@ namespace NeeView
                 }
 
                 Trace.WriteLine($"App.Startup: PID={System.Environment.ProcessId}: {DateTime.Now}");
+                Trace.WriteLine($"App.Build: Config={BuildConfiguration}, Framework={System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}, ProcessPath={System.Environment.ProcessPath ?? "<unknown>"}, LogFile={Environment.LogFile}");
 
                 // ソフトウェアレンダリング
                 if (AppSettings.Current.SoftwareRendering)
@@ -201,6 +214,9 @@ namespace NeeView
             // AnimatedImage ライブラリ初期化
             Trace.WriteLine("Initialize AnimatedImage");
             AnimatedImageChecker.InitializeLibrary();
+
+            Trace.WriteLine("Initialize TrueHDR probe");
+            TrueHdrPresentationProbe.Initialize();
 
             // APPXデータフォルダ移動 (ver.38)
             Trace.WriteLine("Correct LocalAppDataFolder (v38.0)");

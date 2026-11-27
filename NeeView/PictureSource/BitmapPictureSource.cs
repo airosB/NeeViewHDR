@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace NeeView
 {
@@ -14,6 +15,9 @@ namespace NeeView
     public class BitmapPictureSource : IPictureSource<IStreamSource>
     {
         private static readonly BitmapFactory _bitmapFactory = new();
+        private readonly object _hdrCacheLock = new();
+        private BitmapSource? _cachedHdrBitmap;
+        private string? _cachedHdrBitmapKey;
 
 
         public BitmapPictureSource(ArchiveEntry archiveEntry, PictureInfo? pictureInfo)
@@ -43,7 +47,7 @@ namespace NeeView
         {
             token.ThrowIfCancellationRequested();
 
-            //Debug.WriteLine($"{ArchiveEntry}, {size:f0}", "CreateImageSource()");
+            Trace.WriteLine($"HDR: CreateImageSource Entry={ArchiveEntry.EntryLastName}, RequestSize={size.Truncate()}, Mode={setting.Mode}, KeepAspect={setting.IsKeepAspectRatio}");
 
             using var stream = await streamSource.OpenStreamAsync(token);
 
@@ -52,7 +56,45 @@ namespace NeeView
                 size = new Size(size.Width, 0);
             }
 
-            var bitmapSource = _bitmapFactory.CreateBitmapSource(stream, PictureInfo?.BitmapInfo, size, setting, token);
+            BitmapSource bitmapSource = _bitmapFactory.CreateBitmapSource(stream, PictureInfo?.BitmapInfo, size, setting, token);
+
+            if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+            {
+                var displayProfile = HdrDisplayEnvironment.GetCurrentProfile();
+                var preferHighlightPreservation = displayProfile.IsAdvancedColorEnabled && TrueHdrPresentationProbe.Capability.IsReadyForSwapChainPath;
+                Trace.WriteLine($"HDR: AdvancedColor check result={displayProfile.IsAdvancedColorEnabled}, bpc={displayProfile.BitsPerColorChannel}, peak={displayProfile.PeakBrightnessNits:0}nits, detail={displayProfile.Detail}");
+                Trace.WriteLine($"HDR: preferHighlightPreservation={preferHighlightPreservation}");
+
+                var hdrBitmapKey = CreateHdrBitmapKey(bitmapSource, displayProfile, preferHighlightPreservation);
+                var cached = GetCachedHdrBitmap(hdrBitmapKey);
+                if (cached is not null)
+                {
+                    Trace.WriteLine($"HDR: Final HDR bitmap cache hit Entry={ArchiveEntry.EntryLastName}, Key={hdrBitmapKey}");
+                    bitmapSource = cached;
+                    PictureInfo?.SetPixelInfo(bitmapSource);
+                    return bitmapSource;
+                }
+
+                if (!displayProfile.IsAdvancedColorEnabled)
+                {
+                    Trace.WriteLine($"HDR: AdvancedColor disabled or unknown. Try gain map merge anyway Entry={ArchiveEntry.EntryLastName}");
+                }
+
+                try
+                {
+                    var hdrBitmap = UltraHdrImageProcessor.TryCreateHdrBitmap(stream, bitmapSource, displayProfile, ArchiveEntry.EntryFullName, preferHighlightPreservation);
+                    if (hdrBitmap is not null)
+                    {
+                        Trace.WriteLine($"HDR: Gain map merged Entry={ArchiveEntry.EntryLastName}, Size={hdrBitmap.PixelWidth}x{hdrBitmap.PixelHeight}, Format={hdrBitmap.Format}");
+                        SetCachedHdrBitmap(hdrBitmapKey, hdrBitmap);
+                        bitmapSource = hdrBitmap;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine($"HDR: Gain map merge failed. Entry={ArchiveEntry.EntryLastName}, Error={ex.Message}");
+                }
+            }
 
             // 色情報とBPP設定。
             PictureInfo?.SetPixelInfo(bitmapSource);
@@ -113,6 +155,33 @@ namespace NeeView
             var maxHeight = Math.Max(PictureInfo.Size.Height, Config.Current.Performance.MaximumSize.Height);
             var maxSize = new Size(maxWidth, maxHeight);
             return size.Limit(maxSize);
+        }
+
+        private string CreateHdrBitmapKey(BitmapSource bitmapSource, HdrDisplayEnvironment.HdrDisplayProfile profile, bool preferHighlightPreservation)
+        {
+            return $"{ArchiveEntry.EntryFullName}|{bitmapSource.PixelWidth}x{bitmapSource.PixelHeight}|bpc={profile.BitsPerColorChannel}|peak={profile.PeakBrightnessNits:0.0}|preserveHighlights={preferHighlightPreservation}";
+        }
+
+        private BitmapSource? GetCachedHdrBitmap(string key)
+        {
+            lock (_hdrCacheLock)
+            {
+                if (_cachedHdrBitmapKey == key)
+                {
+                    return _cachedHdrBitmap;
+                }
+            }
+
+            return null;
+        }
+
+        private void SetCachedHdrBitmap(string key, BitmapSource bitmap)
+        {
+            lock (_hdrCacheLock)
+            {
+                _cachedHdrBitmapKey = key;
+                _cachedHdrBitmap = bitmap;
+            }
         }
     }
 }
