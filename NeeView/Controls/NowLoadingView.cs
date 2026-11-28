@@ -1,5 +1,6 @@
 ﻿using NeeLaboratory.ComponentModel;
 using System;
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -88,6 +89,17 @@ namespace NeeView
 
             if (isDisplay && Config.Current.Notice.NowLoadingShowMessageStyle != ShowMessageStyle.None)
             {
+                if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+                {
+                    // In HDR rendering path, full-screen loading fade can appear as black insertion.
+                    _nowLoading.BeginAnimation(UIElement.OpacityProperty, null, HandoffBehavior.SnapshotAndReplace);
+                    _nowLoading.Opacity = 0.0;
+                    _progressRing.IsActive = false;
+                    _progressRingTiny.IsActive = false;
+                    Trace.WriteLine("HDRDBG: Suppress NowLoading overlay while HDR display is enabled.");
+                    return;
+                }
+
                 var ani = new DoubleAnimation(1, TimeSpan.FromSeconds(0.5)) { BeginTime = TimeSpan.FromSeconds(0.5) };
                 _nowLoading.BeginAnimation(UIElement.OpacityProperty, ani, HandoffBehavior.SnapshotAndReplace);
 

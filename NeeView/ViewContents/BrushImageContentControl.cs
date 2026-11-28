@@ -33,13 +33,15 @@ namespace NeeView
     {
         public static ImageBrush CreateImageBrush(ImageSource imageSource, Rect viewbox, Stretch stretch)
         {
+            var normalizedViewbox = NormalizeViewbox(viewbox);
+
             var brush = new ImageBrush();
             brush.ImageSource = imageSource;
             brush.AlignmentX = AlignmentX.Left;
             brush.AlignmentY = AlignmentY.Top;
             brush.Stretch = stretch;
             brush.TileMode = TileMode.None;
-            brush.Viewbox = viewbox;
+            brush.Viewbox = normalizedViewbox;
             brush.ViewboxUnits = BrushMappingMode.RelativeToBoundingBox;
 
             if (brush.CanFreeze)
@@ -48,6 +50,27 @@ namespace NeeView
             }
 
             return brush;
+        }
+
+        private static Rect NormalizeViewbox(Rect viewbox)
+        {
+            if (viewbox.IsEmpty)
+            {
+                return viewbox;
+            }
+
+            var x = System.Math.Clamp(viewbox.X, 0.0, 1.0);
+            var y = System.Math.Clamp(viewbox.Y, 0.0, 1.0);
+            var width = System.Math.Clamp(viewbox.Width, 0.0, 1.0 - x);
+            var height = System.Math.Clamp(viewbox.Height, 0.0, 1.0 - y);
+
+            const double epsilon = 0.0001;
+            if (x <= epsilon && y <= epsilon && System.Math.Abs(1.0 - width) <= epsilon && System.Math.Abs(1.0 - height) <= epsilon)
+            {
+                return new Rect(0.0, 0.0, 1.0, 1.0);
+            }
+
+            return new Rect(x, y, width, height);
         }
 
         public static Size GetImageSourcePixelSize(UIElement element)

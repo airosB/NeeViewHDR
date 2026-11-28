@@ -322,12 +322,18 @@ namespace NeeView
                     case DataState.None:
                         LocalDebug.WriteLine($"CreateContent.Ready: {ArchiveEntry}");
                         if (_strategy is ImageViewContentStrategy
-                            && ImageSource is BitmapSource previousBitmap
-                            && previousBitmap.Format == PixelFormats.Rgba128Float
                             && Content is FrameworkElement previousContent)
                         {
-                            Trace.WriteLine("HDRDBG: Keep previous HDR frame while next source is loading.");
-                            return new ViewContentData(previousContent, ViewContentState.Loading);
+                            if (ContainsHdrSwapChainContent(previousContent) && Config.Current.Image.Standard.IsHdrDisplayEnabled)
+                            {
+                                Trace.WriteLine("HDRDBG: Use neutral HDR loading placeholder to avoid stale-frame flash.");
+                                return new ViewContentData(CreateHdrLoadingPlaceholder(), ViewContentState.Loading);
+                            }
+                            else
+                            {
+                                Trace.WriteLine("HDRDBG: Keep previous image frame while next source is loading.");
+                                return new ViewContentData(previousContent, ViewContentState.Loading);
+                            }
                         }
 
                         bool isBlackBackground = this.Page.Content is MediaPageContent;
@@ -381,6 +387,81 @@ namespace NeeView
                 (DummyViewContentStrategy, _) => true,
                 _ => false,
             };
+        }
+
+        private static bool ContainsHdrSwapChainContent(FrameworkElement root)
+        {
+            var stack = new System.Collections.Generic.Stack<DependencyObject>();
+            stack.Push(root);
+
+            while (stack.Count > 0)
+            {
+                var current = stack.Pop();
+                if (current is HdrSwapChainImageContentControl)
+                {
+                    return true;
+                }
+
+                int childCount;
+                try
+                {
+                    childCount = VisualTreeHelper.GetChildrenCount(current);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                for (int i = 0; i < childCount; i++)
+                {
+                    var child = VisualTreeHelper.GetChild(current, i);
+                    if (child is not null)
+                    {
+                        stack.Push(child);
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static FrameworkElement CreateHdrLoadingPlaceholder()
+        {
+            // Keep loading visuals non-black in HDR to reduce blackout perception
+            // without reintroducing stale previous-frame flashes.
+            var configured = Config.Current.Book.LoadingPageColor;
+            var minLuma = 56; // avoid perceptual blackout in HDR transition gaps
+            var clamped = Color.FromRgb(
+                (byte)Math.Max(configured.R, minLuma),
+                (byte)Math.Max(configured.G, minLuma),
+                (byte)Math.Max(configured.B, minLuma));
+            var background = new SolidColorBrush(clamped);
+            background.Freeze();
+
+            var grid = new Grid()
+            {
+                Background = background,
+                Children =
+                {
+                    new TextBlock()
+                    {
+                        Text = "Loading",
+                        Foreground = Brushes.Gray,
+                        FontSize = 18,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(0, -36, 0, 0),
+                    },
+                    new ProgressRing()
+                    {
+                        Foreground = Brushes.Gray,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    }
+                }
+            };
+
+            return grid;
         }
 
         private IViewContentStrategy CreateStrategy(object data)

@@ -804,7 +804,14 @@ namespace NeeView.PageFrames
             if (_context.IsReadyToPageMove && !next.Value.IsStable && next.Value.Content is PageFrameContent item && item.GetViewContentState() < ViewContentState.Loaded)
             {
                 next.Value.SetStable(false);
-                _selected.Set(next, true);
+                if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+                {
+                    Trace.WriteLine($"HDRDBG: Delay selection switch until next container is loaded. next={next.Value.FrameRange}");
+                }
+                else
+                {
+                    _selected.Set(next, true);
+                }
                 _delayMove.MoveTo(new PageFrameMoveParameter(next.Value, direction, true, relational, flush), next.Value);
             }
             else
@@ -1646,6 +1653,13 @@ namespace NeeView.PageFrames
         /// <exception cref="NotImplementedException"></exception>
         private void UpdateFrameOpacity(LinkedListNode<PageFrameContainer> node)
         {
+            if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+            {
+                _containers.KeepOnlyContainerVisible(node);
+                Trace.WriteLine("HDRDBG: Keep only selected container visible in HDR mode.");
+                return;
+            }
+
             if (_context.PageChangeType == PageMoveType.Fade)
             {
                 _containers.Fade(node);

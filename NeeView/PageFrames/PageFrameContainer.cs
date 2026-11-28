@@ -384,6 +384,17 @@ namespace NeeView.PageFrames
                 _transitionContentControl.Content = null;
                 _transitionContentControl.Opacity = 1.0;
             }
+            else if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+            {
+                // In HDR mode, avoid delayed visual reparent through transition socket.
+                // Late swap can introduce a post-switch blackout.
+                StopTransitionSwapTimer();
+                _contentControl.Content = _content.Content;
+                _transitionContentControl.Visibility = Visibility.Collapsed;
+                _transitionContentControl.Content = null;
+                _transitionContentControl.Opacity = 1.0;
+                Trace.WriteLine("HDRDBG: AttachContent bypass transition socket in HDR mode.");
+            }
             else
             {
                 _transitionContentControl.Content = _content.Content;
@@ -447,6 +458,12 @@ namespace NeeView.PageFrames
 
         private void EndContentTransition()
         {
+            if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+            {
+                CompleteContentTransition();
+                return;
+            }
+
             if (_transitionContentControl.Visibility == Visibility.Collapsed)
             {
                 DisposeDeferredContent();
@@ -651,6 +668,15 @@ namespace NeeView.PageFrames
         public void SetStable(bool stable)
         {
             IsStable = stable;
+            if (!stable && Config.Current.Image.Standard.IsHdrDisplayEnabled && Activity.IsSelected)
+            {
+                // In HDR mode, collapsing unstable container can expose a black frame
+                // even while child HDR controls are already rendering.
+                this.Visibility = Visibility.Visible;
+                Trace.WriteLine("HDRDBG: Keep container visible while unstable in HDR mode.");
+                return;
+            }
+
             this.Visibility = IsStable ? Visibility.Visible : Visibility.Collapsed;
         }
 
@@ -692,6 +718,9 @@ namespace NeeView.PageFrames
         public void ResetFade()
         {
             CancelFadeAnime();
+            _contentControl.Opacity = 1.0;
+            _transitionContentControl.Opacity = 1.0;
+            Background = Brushes.Transparent;
             this.IsHitTestVisible = true;
             this.Visibility = Visibility.Visible;
             this.Opacity = 1.0;
@@ -708,6 +737,13 @@ namespace NeeView.PageFrames
 
         public void FadeIn(TimeSpan duration)
         {
+            if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+            {
+                // Avoid opacity animation path when HDR swap-chain (HwndHost) may be active.
+                ResetFade();
+                return;
+            }
+
             this.IsHitTestVisible = true;
 
             this.Visibility = Visibility.Visible;
@@ -726,6 +762,19 @@ namespace NeeView.PageFrames
 
         public void FadeOut(TimeSpan duration)
         {
+            if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+            {
+                // Avoid opacity animation path when HDR swap-chain (HwndHost) may be active.
+                CancelFadeAnime();
+                _contentControl.Opacity = 1.0;
+                _transitionContentControl.Opacity = 1.0;
+                Background = Brushes.Transparent;
+                this.IsHitTestVisible = false;
+                this.Visibility = Visibility.Collapsed;
+                this.Opacity = 1.0;
+                return;
+            }
+
             this.IsHitTestVisible = false;
 
             if (this.Visibility == Visibility.Collapsed)

@@ -52,17 +52,35 @@ namespace NeeView
             Trace.WriteLine($"HDR: CreateImageSource Entry={ArchiveEntry.EntryLastName}, RequestSize={size.Truncate()}, Mode={setting.Mode}, KeepAspect={setting.IsKeepAspectRatio}");
 
             using var stream = await streamSource.OpenStreamAsync(token);
+            MemoryStream? bufferedStream = null;
 
             if (setting.IsKeepAspectRatio && !size.IsEmpty)
             {
                 size = new Size(size.Width, 0);
             }
 
-            BitmapSource bitmapSource = _bitmapFactory.CreateBitmapSource(stream, PictureInfo?.BitmapInfo, size, setting, token);
             var displayProfile = HdrDisplayEnvironment.GetCurrentProfile();
             var isHdrDisplayRequested = Config.Current.Image.Standard.IsHdrDisplayEnabled;
             var isHdrDisplayActive = isHdrDisplayRequested && displayProfile.IsAdvancedColorEnabled;
             var canUseHdrPipeline = TrueHdrPresentationProbe.Capability.IsReadyForSwapChainPath;
+            var shouldTryGpuPayload = isHdrDisplayRequested && canUseHdrPipeline;
+
+            Stream decodeStream = stream;
+            if (shouldTryGpuPayload && !stream.CanSeek)
+            {
+                bufferedStream = new MemoryStream();
+                await stream.CopyToAsync(bufferedStream, token);
+                bufferedStream.Position = 0;
+                decodeStream = bufferedStream;
+                Trace.WriteLine($"HDR: Source stream is non-seekable. Buffered for decode/payload. Entry={ArchiveEntry.EntryLastName}, bytes={bufferedStream.Length}");
+            }
+
+            if (decodeStream.CanSeek)
+            {
+                decodeStream.Seek(0, SeekOrigin.Begin);
+            }
+
+            BitmapSource bitmapSource = _bitmapFactory.CreateBitmapSource(decodeStream, PictureInfo?.BitmapInfo, size, setting, token);
 
             if (_cachedHdrRequested != isHdrDisplayRequested || _cachedAdvancedColorEnabled != displayProfile.IsAdvancedColorEnabled)
             {
@@ -88,17 +106,27 @@ namespace NeeView
                 Trace.WriteLine($"HDR: Ignore HDR toggle because AdvancedColor is disabled. Entry={ArchiveEntry.EntryLastName}");
             }
 
-            if (isHdrDisplayRequested && canUseHdrPipeline)
+            if (shouldTryGpuPayload)
             {
                 Trace.WriteLine($"HDR: AdvancedColor check result={displayProfile.IsAdvancedColorEnabled}, bpc={displayProfile.BitsPerColorChannel}, peak={displayProfile.PeakBrightnessNits:0}nits, detail={displayProfile.Detail}");
 
                 try
                 {
-                    var payload = UltraHdrImageProcessor.TryCreateGpuPayload(stream, bitmapSource, ArchiveEntry.EntryFullName);
+                    if (decodeStream.CanSeek)
+                    {
+                        decodeStream.Seek(0, SeekOrigin.Begin);
+                    }
+
+                    var payload = UltraHdrImageProcessor.TryCreateGpuPayload(decodeStream, bitmapSource, ArchiveEntry.EntryFullName);
                     if (payload is not null)
                     {
-                        HdrSwapChainHost.RegisterUltraHdrPayload(bitmapSource, payload);
+                        var payloadKey = HdrSwapChainHost.CreateUltraHdrPayloadKey(ArchiveEntry.EntryFullName, bitmapSource.PixelWidth, bitmapSource.PixelHeight);
+                        HdrSwapChainHost.RegisterUltraHdrPayload(bitmapSource, payload, payloadKey);
                         Trace.WriteLine($"HDR: Registered GPU payload Entry={ArchiveEntry.EntryLastName}, GainMap={payload.GainMapBitmap.PixelWidth}x{payload.GainMapBitmap.PixelHeight}");
+                    }
+                    else
+                    {
+                        Trace.WriteLine($"HDR: GPU payload not found. Entry={ArchiveEntry.EntryLastName}, format={bitmapSource.Format}, size={bitmapSource.PixelWidth}x{bitmapSource.PixelHeight}");
                     }
                 }
                 catch (Exception ex)

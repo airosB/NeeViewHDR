@@ -74,16 +74,11 @@ namespace NeeView
         // 画像生成に影響する設定のハッシュ値取得
         private static int GetEnvironmentHashCode()
         {
-            var displayProfile = HdrDisplayEnvironment.GetCurrentProfile();
             var isHdrDisplayRequested = Config.Current.Image.Standard.IsHdrDisplayEnabled;
-            var isHdrDisplayActive = isHdrDisplayRequested && displayProfile.IsAdvancedColorEnabled;
             return HashCode.Combine(
                 Config.Current.ImageResizeFilter.GetEnvironmentHashCode(),
                 Config.Current.ImageCustomSize.GetEnvironmentHashCode(),
-                isHdrDisplayRequested,
-                isHdrDisplayActive,
-                displayProfile.IsAdvancedColorEnabled,
-                displayProfile.BitsPerColorChannel);
+                isHdrDisplayRequested);
         }
 
         /// <summary>

@@ -654,5 +654,26 @@ namespace NeeView.PageFrames
                 }
             }
         }
+
+        public void KeepOnlyContainerVisible(LinkedListNode<PageFrameContainer> node)
+        {
+            var containers = Collect<PageFrameContent>().ToList();
+
+            foreach (var element in containers)
+            {
+                if (element == node.Value)
+                {
+                    element.ResetFade();
+                    element.Visibility = Visibility.Visible;
+                    element.IsHitTestVisible = true;
+                }
+                else
+                {
+                    element.CancelScroll();
+                    element.Visibility = Visibility.Collapsed;
+                    element.IsHitTestVisible = false;
+                }
+            }
+        }
     }
 }

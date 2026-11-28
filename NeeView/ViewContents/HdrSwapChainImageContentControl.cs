@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -18,8 +19,12 @@ namespace NeeView
     public class HdrSwapChainImageContentControl : ImageContentControl
     {
         private const int RequiredPresentedFrames = 2;
-        private const int RequiredPresentedFramesAfterFirst = 6;
+        private const int RequiredPresentedFramesAfterFirst = 1;
         private const int HostRevealDelayFrames = 1;
+        private const int FrameDiagnosticsSelectedInterval = 6;
+        private const int FrameDiagnosticsBackgroundInterval = 24;
+        private static readonly bool IsFrameDiagnosticsEnabled = IsFrameDiagnosticsRequested();
+        private static readonly ConditionalWeakTable<BitmapSource, BrightnessSnapshot> BrightnessSnapshots = new();
         private static readonly bool IsDebugOverlayEnabled = IsDebugOverlayRequested();
         private static readonly Stopwatch DebugStopwatch = Stopwatch.StartNew();
         private static readonly object DebugPopupLock = new();
@@ -32,6 +37,7 @@ namespace NeeView
         private Rect _viewbox;
         private HdrSwapChainHost? _host;
         private bool _preferHdrPresentation;
+        private string? _ultraHdrPayloadKey;
         private Rectangle? _fallbackRectangle;
         private int _pendingFallbackHideFrames;
         private bool _isRenderingHooked;
@@ -41,15 +47,38 @@ namespace NeeView
         private int _postFirstFramePresentedCount;
         private bool _hasFirstFramePresentedForCurrentRequest;
         private bool _isReadyForDisplayRaised;
+        private bool _hasPresentedFrameAtLeastOnce;
+        private Visibility? _lastLoggedFallbackVisibility;
+        private Visibility? _lastLoggedHostVisibility;
+        private bool _isFrameDiagnosticsHooked;
+        private long _frameDiagnosticsSequence;
+        private double _lastFrameDiagnosticsRenderingTime = double.NaN;
         private readonly int _instanceId;
+
+        private sealed class BrightnessSnapshot
+        {
+            public BrightnessSnapshot(double averageLuminance, int sampleCount)
+            {
+                AverageLuminance = averageLuminance;
+                SampleCount = sampleCount;
+            }
+
+            public double AverageLuminance { get; }
+            public int SampleCount { get; }
+        }
 
         public event EventHandler? ReadyForDisplay;
 
-        public HdrSwapChainImageContentControl(PageFrameElement source, ImageSource image, ViewContentSize contentSize, PageBackgroundSource backgroundSource, bool preferHdrPresentation)
+        public int PostFirstFramePresentedCount => _postFirstFramePresentedCount;
+
+        public bool HasFirstFramePresentedForCurrentRequest => _hasFirstFramePresentedForCurrentRequest;
+
+        public HdrSwapChainImageContentControl(PageFrameElement source, ImageSource image, ViewContentSize contentSize, PageBackgroundSource backgroundSource, bool preferHdrPresentation, string? ultraHdrPayloadKey)
             : base(source, image, contentSize, backgroundSource)
         {
             _instanceId = RuntimeHelpers.GetHashCode(this);
             _preferHdrPresentation = preferHdrPresentation;
+            _ultraHdrPayloadKey = ultraHdrPayloadKey;
         }
 
         protected override TargetElement CreateTarget(ImageSource imageSource, Rect viewbox)
@@ -63,10 +92,11 @@ namespace NeeView
             // NOTE: CreateTarget() is called from base constructor before this derived
             // constructor body runs. Do not depend on _preferHdrPresentation here.
             var initialPreferHdrPresentation = Config.Current.Image.Standard.IsHdrDisplayEnabled;
+            var isHdrSource = IsHdrSource(bitmap);
 
             _bitmapSource = bitmap;
             _viewbox = viewbox;
-            Trace.WriteLine($"HDRDBG: HdrSwapChainImageContentControl.CreateTarget size={bitmap.PixelWidth}x{bitmap.PixelHeight}, format={bitmap.Format}, viewbox={viewbox}, preferHdr={initialPreferHdrPresentation}");
+            Trace.WriteLine($"HDRDBG: HdrSwapChainImageContentControl.CreateTarget size={bitmap.PixelWidth}x{bitmap.PixelHeight}, format={bitmap.Format}, viewbox={viewbox}, preferHdr={initialPreferHdrPresentation}, hdrSource={isHdrSource}");
 
             var transitionFallbackImage = CreateFallbackImageSource(bitmap);
 
@@ -74,15 +104,14 @@ namespace NeeView
             {
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 VerticalAlignment = VerticalAlignment.Stretch,
-                Fill = transitionFallbackImage is null
-                    ? Brushes.Transparent
-                    : BrushImageContentTools.CreateImageBrush(transitionFallbackImage, viewbox, Stretch.Uniform),
+                Fill = BrushImageContentTools.CreateImageBrush(transitionFallbackImage, viewbox, Stretch.Fill),
                 Visibility = Visibility.Visible,
                 IsHitTestVisible = false,
             };
 
             _host = new HdrSwapChainHost();
             _host.Visibility = Visibility.Hidden;
+            LogVisualStateTransition("CreateTarget");
             _host.FramePresented += (_, e) =>
             {
                 // PresentBitmap() can synchronously raise FramePresented before
@@ -94,10 +123,13 @@ namespace NeeView
                     return;
                 }
 
+                _hasPresentedFrameAtLeastOnce = true;
+
                 OnCurrentFramePresented($"FramePresented(current:{e.RequestId})", isFirstFramePresented: false);
             };
             _host.FirstFramePresented += (_, _) =>
             {
+                _hasPresentedFrameAtLeastOnce = true;
                 OnCurrentFramePresented("FirstFramePresented", isFirstFramePresented: true);
             };
             _host.Loaded += (_, _) =>
@@ -106,9 +138,12 @@ namespace NeeView
                 UpdateDebugOverlay("HostLoaded");
                 PresentCurrentBitmap();
             };
-            _pendingRequestId = _host.PresentBitmap(bitmap, CreatePresentationSourceRect(bitmap), initialPreferHdrPresentation);
+            _pendingRequestId = 0;
 
-            var root = new Grid();
+            var root = new Grid()
+            {
+                ClipToBounds = true,
+            };
             root.Children.Add(new Rectangle()
             {
                 HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -121,6 +156,7 @@ namespace NeeView
             {
                 EnsureGlobalDebugPopup();
             }
+            StartFrameDiagnostics();
             UpdateDebugOverlay("CreateTarget");
 
             // The fallback can intentionally keep the previous frame and may have
@@ -128,11 +164,12 @@ namespace NeeView
             return new TargetElement(root, root);
         }
 
-        public void UpdateImage(BitmapSource bitmapSource, Rect viewbox, bool preferHdrPresentation)
+        public void UpdateImage(BitmapSource bitmapSource, Rect viewbox, bool preferHdrPresentation, string? ultraHdrPayloadKey)
         {
             _bitmapSource = bitmapSource;
             _viewbox = viewbox;
             _preferHdrPresentation = preferHdrPresentation;
+            _ultraHdrPayloadKey = ultraHdrPayloadKey;
             UpdateFallback(bitmapSource, viewbox);
             CancelFallbackHide();
             _currentFramePresentedCount = 0;
@@ -140,29 +177,15 @@ namespace NeeView
             _hasFirstFramePresentedForCurrentRequest = false;
             _isReadyForDisplayRaised = false;
 
-            if (IsHdrFrameHoldMode())
+            if (IsHdrFrameHoldMode() && _hasPresentedFrameAtLeastOnce)
             {
-                if (_fallbackRectangle is not null)
-                {
-                    _fallbackRectangle.Visibility = Visibility.Collapsed;
-                }
-                if (_host is not null)
-                {
-                    // Keep the previous swap-chain frame visible until the next frame is actually presented.
-                    _host.Visibility = Visibility.Visible;
-                }
+                // Keep the previous swap-chain frame visible until the next frame is actually presented.
+                SetVisualState(Visibility.Collapsed, Visibility.Visible, "UpdateImage(HDR-overlay-hold)");
                 UpdateDebugOverlay("UpdateImage(HDR-overlay-hold)");
             }
             else
             {
-                if (_fallbackRectangle is not null)
-                {
-                    _fallbackRectangle.Visibility = Visibility.Visible;
-                }
-                if (_host is not null)
-                {
-                    _host.Visibility = Visibility.Hidden;
-                }
+                SetVisualState(Visibility.Visible, Visibility.Hidden, "UpdateImage(SDR-fallback)");
                 UpdateDebugOverlay("UpdateImage(SDR-fallback)");
             }
 
@@ -177,16 +200,8 @@ namespace NeeView
                 return;
             }
 
-            if (_preferHdrPresentation && bitmapSource.Format == PixelFormats.Rgba128Float)
-            {
-                // HDR transition path keeps the previous swap-chain frame and does not
-                // show SDR-converted fallback to avoid clipped highlights.
-                _fallbackRectangle.Fill = Brushes.Transparent;
-                return;
-            }
-
             var fallbackImage = CreateFallbackImageSource(bitmapSource);
-            _fallbackRectangle.Fill = BrushImageContentTools.CreateImageBrush(fallbackImage, viewbox, Stretch.Uniform);
+            _fallbackRectangle.Fill = BrushImageContentTools.CreateImageBrush(fallbackImage, viewbox, Stretch.Fill);
         }
 
         private void ScheduleFallbackHide()
@@ -240,6 +255,7 @@ namespace NeeView
             {
                 _host.Visibility = Visibility.Visible;
             }
+            LogVisualStateTransition("RevealHostAndHideFallback");
             UpdateDebugOverlay("RevealHostAndHideFallback");
 
             CancelFallbackHide();
@@ -254,6 +270,11 @@ namespace NeeView
         {
             if (IsHdrFrameHoldMode())
             {
+                if (_isReadyForDisplayRaised)
+                {
+                    return;
+                }
+
                 _currentFramePresentedCount++;
                 if (isFirstFramePresented)
                 {
@@ -286,6 +307,8 @@ namespace NeeView
                 {
                     _host.Visibility = Visibility.Visible;
                 }
+                LogVisualStateTransition("HDR-hold ready");
+                Trace.WriteLine($"HDRDBG: Reveal host in HDR-hold. req={_pendingRequestId}, presented={_currentFramePresentedCount}, postFirst={_postFirstFramePresentedCount}");
 
                 if (!_isReadyForDisplayRaised)
                 {
@@ -309,7 +332,18 @@ namespace NeeView
         private bool IsHdrFrameHoldMode()
         {
             return _preferHdrPresentation
-                && _bitmapSource is not null;
+                && _bitmapSource is not null
+                && IsHdrSource(_bitmapSource);
+        }
+
+        private bool IsHdrSource(BitmapSource bitmapSource)
+        {
+            if (bitmapSource.Format == PixelFormats.Rgba128Float)
+            {
+                return true;
+            }
+
+            return HdrSwapChainHost.HasUltraHdrPayload(bitmapSource, _ultraHdrPayloadKey);
         }
 
         private static ImageSource CreateFallbackImageSource(BitmapSource bitmapSource)
@@ -334,11 +368,51 @@ namespace NeeView
 
             Trace.WriteLine($"HDRDBG: PresentCurrentBitmap forward to host. size={_bitmapSource.PixelWidth}x{_bitmapSource.PixelHeight}, format={_bitmapSource.Format}");
             UpdateDebugOverlay("PresentCurrentBitmap");
-            _pendingRequestId = _host.PresentBitmap(_bitmapSource, CreatePresentationSourceRect(_bitmapSource), _preferHdrPresentation);
+            _pendingRequestId = _host.PresentBitmap(_bitmapSource, CreatePresentationSourceRect(_bitmapSource), _preferHdrPresentation, _ultraHdrPayloadKey);
+        }
+
+        private void SetVisualState(Visibility fallbackVisibility, Visibility hostVisibility, string stage)
+        {
+            if (_fallbackRectangle is not null)
+            {
+                _fallbackRectangle.Visibility = fallbackVisibility;
+            }
+
+            if (_host is not null)
+            {
+                _host.Visibility = hostVisibility;
+            }
+
+            LogVisualStateTransition(stage);
+        }
+
+        private void LogVisualStateTransition(string stage)
+        {
+            if (_fallbackRectangle is null || _host is null)
+            {
+                return;
+            }
+
+            var fallbackVisibility = _fallbackRectangle.Visibility;
+            var hostVisibility = _host.Visibility;
+            if (_lastLoggedFallbackVisibility == fallbackVisibility && _lastLoggedHostVisibility == hostVisibility)
+            {
+                return;
+            }
+
+            _lastLoggedFallbackVisibility = fallbackVisibility;
+            _lastLoggedHostVisibility = hostVisibility;
+            var sizeText = _bitmapSource is null ? "null" : $"{_bitmapSource.PixelWidth}x{_bitmapSource.PixelHeight}";
+            Trace.WriteLine($"HDRVIS: {stage} id={_instanceId}, fb={fallbackVisibility}, host={hostVisibility}, req={_pendingRequestId}, bmp={sizeText}, preferHdr={_preferHdrPresentation}");
         }
 
         private void UpdateDebugOverlay(string stage)
         {
+            if (!IsDebugOverlayEnabled)
+            {
+                return;
+            }
+
             var hostVisible = _host?.Visibility.ToString() ?? "null";
             var fallbackVisible = _fallbackRectangle?.Visibility.ToString() ?? "null";
             var sizeText = _bitmapSource is null ? "null" : $"{_bitmapSource.PixelWidth}x{_bitmapSource.PixelHeight}";
@@ -347,7 +421,7 @@ namespace NeeView
 
             WindowTitle.SetDebugSuffix($"HDRDBG id={_instanceId} {ms:F1}ms #{sequence} {stage} bmp={sizeText} fb={fallbackVisible} host={hostVisible} p={_currentFramePresentedCount} req={_pendingRequestId}");
 
-            if (!IsDebugOverlayEnabled || _debugPopupTextBlock is null)
+            if (_debugPopupTextBlock is null)
             {
                 return;
             }
@@ -378,6 +452,217 @@ namespace NeeView
 
             _debugPopupTextBlock.Text = sb.ToString();
             RepositionGlobalDebugPopup();
+        }
+
+        private void StartFrameDiagnostics()
+        {
+            if (!IsFrameDiagnosticsEnabled || _isFrameDiagnosticsHooked)
+            {
+                return;
+            }
+
+            CompositionTarget.Rendering += OnFrameDiagnosticsRendering;
+            _isFrameDiagnosticsHooked = true;
+        }
+
+        private void StopFrameDiagnostics()
+        {
+            if (!_isFrameDiagnosticsHooked)
+            {
+                return;
+            }
+
+            CompositionTarget.Rendering -= OnFrameDiagnosticsRendering;
+            _isFrameDiagnosticsHooked = false;
+        }
+
+        private void OnFrameDiagnosticsRendering(object? sender, EventArgs e)
+        {
+            if (!IsFrameDiagnosticsEnabled)
+            {
+                return;
+            }
+
+            var sequence = unchecked(++_frameDiagnosticsSequence);
+            var renderingTime = e is RenderingEventArgs renderingEventArgs
+                ? renderingEventArgs.RenderingTime.TotalMilliseconds
+                : -1.0;
+
+            if (!ShouldEmitFrameDiagnosticsLog(renderingTime, out var container))
+            {
+                return;
+            }
+
+            var (avgLuma, sampleCount) = GetAverageLuminance(_bitmapSource);
+            var fallbackVisibility = _fallbackRectangle?.Visibility.ToString() ?? "null";
+            var hostVisibility = _host?.Visibility.ToString() ?? "null";
+            var pathPosition = GetPathPosition();
+            var containerState = GetContainerState(container);
+
+            Trace.WriteLine(
+                $"HDRFRAME: id={_instanceId}, seq={sequence}, t={renderingTime:F2}ms, " +
+                $"luma={(double.IsNaN(avgLuma) ? "nan" : avgLuma.ToString("F4"))}, samples={sampleCount}, " +
+                $"path={pathPosition}, controlVis={Visibility}, controlOpacity={Opacity:F2}, " +
+                $"fb={fallbackVisibility}, host={hostVisibility}, req={_pendingRequestId}, container={containerState}");
+        }
+
+        private bool ShouldEmitFrameDiagnosticsLog(double renderingTime, out PageFrameContainer? container)
+        {
+            container = FindContainer();
+
+            // Guard against duplicate Rendering callbacks in a single timing tick.
+            if (renderingTime >= 0.0 && Math.Abs(renderingTime - _lastFrameDiagnosticsRenderingTime) < 0.0001)
+            {
+                return false;
+            }
+
+            _lastFrameDiagnosticsRenderingTime = renderingTime;
+
+            var interval = FrameDiagnosticsBackgroundInterval;
+            if (container is not null)
+            {
+                var isSelectedVisible = container.Activity.IsSelected && container.Activity.IsVisible;
+                var isTransitioning = !container.IsStable
+                    || _fallbackRectangle?.Visibility == Visibility.Visible
+                    || _host?.Visibility != Visibility.Visible;
+
+                if (isSelectedVisible || isTransitioning)
+                {
+                    interval = FrameDiagnosticsSelectedInterval;
+                }
+            }
+
+            if (interval <= 1)
+            {
+                return true;
+            }
+
+            return (_frameDiagnosticsSequence % interval) == 0;
+        }
+
+        private string GetPathPosition()
+        {
+            var fallbackVisible = _fallbackRectangle?.Visibility == Visibility.Visible;
+            var hostVisible = _host?.Visibility == Visibility.Visible;
+
+            if (fallbackVisible && hostVisible)
+            {
+                return "fallback+host";
+            }
+
+            if (hostVisible)
+            {
+                return "host-front";
+            }
+
+            if (fallbackVisible)
+            {
+                return "fallback-front";
+            }
+
+            return "none";
+        }
+
+        private string GetContainerState(PageFrameContainer? container)
+        {
+            return container is null
+                ? "none"
+                : $"vis={container.Visibility},op={container.Opacity:F2},stable={container.IsStable},hit={container.IsHitTestVisible},selected={container.Activity.IsSelected},activityVisible={container.Activity.IsVisible}";
+        }
+
+        private PageFrameContainer? FindContainer()
+        {
+            DependencyObject? current = this;
+            while (current is not null)
+            {
+                if (current is PageFrameContainer container)
+                {
+                    return container;
+                }
+
+                current = VisualTreeHelper.GetParent(current);
+            }
+
+            return null;
+        }
+
+        private static (double averageLuminance, int sampleCount) GetAverageLuminance(BitmapSource? bitmap)
+        {
+            if (bitmap is null)
+            {
+                return (double.NaN, 0);
+            }
+
+            if (BrightnessSnapshots.TryGetValue(bitmap, out var cached))
+            {
+                return (cached.AverageLuminance, cached.SampleCount);
+            }
+
+            var computed = ComputeAverageLuminance(bitmap);
+            BrightnessSnapshots.Add(bitmap, computed);
+            return (computed.AverageLuminance, computed.SampleCount);
+        }
+
+        private static BrightnessSnapshot ComputeAverageLuminance(BitmapSource bitmap)
+        {
+            try
+            {
+                BitmapSource sampleSource = bitmap;
+                if (sampleSource.Format != PixelFormats.Bgra32 && sampleSource.Format != PixelFormats.Pbgra32)
+                {
+                    sampleSource = new FormatConvertedBitmap(sampleSource, PixelFormats.Bgra32, null, 0);
+                }
+
+                var width = sampleSource.PixelWidth;
+                var height = sampleSource.PixelHeight;
+                if (width <= 0 || height <= 0)
+                {
+                    return new BrightnessSnapshot(double.NaN, 0);
+                }
+
+                var stepX = Math.Max(1, width / 64);
+                var stepY = Math.Max(1, height / 64);
+                var stride = width * 4;
+                var rowBuffer = ArrayPool<byte>.Shared.Rent(stride);
+
+                try
+                {
+                    double sum = 0.0;
+                    int count = 0;
+
+                    for (int y = 0; y < height; y += stepY)
+                    {
+                        sampleSource.CopyPixels(new Int32Rect(0, y, width, 1), rowBuffer, stride, 0);
+
+                        for (int x = 0; x < width; x += stepX)
+                        {
+                            var index = x * 4;
+                            var b = rowBuffer[index + 0] / 255.0;
+                            var g = rowBuffer[index + 1] / 255.0;
+                            var r = rowBuffer[index + 2] / 255.0;
+                            var luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                            sum += luma;
+                            count++;
+                        }
+                    }
+
+                    if (count <= 0)
+                    {
+                        return new BrightnessSnapshot(double.NaN, 0);
+                    }
+
+                    return new BrightnessSnapshot(sum / count, count);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rowBuffer);
+                }
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"HDRFRAME: luminance computation failed. {ex.Message}");
+                return new BrightnessSnapshot(double.NaN, 0);
+            }
         }
 
         private static void EnsureGlobalDebugPopup()
@@ -448,7 +733,36 @@ namespace NeeView
 
         private static bool IsDebugOverlayRequested()
         {
-            return true;
+            var env = System.Environment.GetEnvironmentVariable("NEEVIEW_HDR_DEBUG_OVERLAY");
+            if (string.Equals(env, "1", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(env, "true", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (AppContext.TryGetSwitch("NeeView.HdrDebugOverlay", out var enabled) && enabled)
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsFrameDiagnosticsRequested()
+        {
+            var env = System.Environment.GetEnvironmentVariable("NEEVIEW_HDR_FRAME_DIAGNOSTICS");
+            if (string.Equals(env, "1", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(env, "true", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (AppContext.TryGetSwitch("NeeView.HdrFrameDiagnostics", out var enabled) && enabled)
+            {
+                return true;
+            }
+
+            return false;
         }
 
         private Int32Rect? CreatePresentationSourceRect(BitmapSource bitmap)
@@ -503,6 +817,7 @@ namespace NeeView
                 Trace.WriteLine("HDRDBG: HdrSwapChainImageContentControl.Dispose");
                 WindowTitle.SetDebugSuffix("HDRDBG disposed");
                 CancelFallbackHide();
+                StopFrameDiagnostics();
                 _host?.Dispose();
                 _host = null;
                 _fallbackRectangle = null;

@@ -120,11 +120,13 @@ namespace NeeView
         {
             if (sourceStream is null || sourceBitmap is null)
             {
+                Trace.WriteLine("HDR: UltraHdr GPU payload skipped: source stream or bitmap is null.");
                 return null;
             }
 
             if (!sourceStream.CanSeek)
             {
+                Trace.WriteLine("HDR: UltraHdr GPU payload skipped: source stream is not seekable.");
                 return null;
             }
 
@@ -153,22 +155,26 @@ namespace NeeView
                 var sourceBytes = ReadAllBytes(sourceStream);
                 if (sourceBytes.Length == 0)
                 {
+                    Trace.WriteLine($"HDR: UltraHdr GPU payload skipped: source bytes empty key={imageCacheKey}");
                     return null;
                 }
 
                 if (!TryParseUltraHdrMetadata(sourceBytes, out var metadata))
                 {
+                    Trace.WriteLine($"HDR: UltraHdr GPU payload skipped: metadata not found key={imageCacheKey}");
                     return null;
                 }
 
                 if (!TryExtractGainMapJpeg(sourceBytes, metadata.GainMapLength, out var gainMapBytes))
                 {
+                    Trace.WriteLine($"HDR: UltraHdr GPU payload skipped: gain-map jpeg not found key={imageCacheKey}");
                     return null;
                 }
 
                 var gainMap = DecodeGainMap(gainMapBytes, sourceBitmap.PixelWidth, sourceBitmap.PixelHeight);
                 if (gainMap is null)
                 {
+                    Trace.WriteLine($"HDR: UltraHdr GPU payload skipped: gain-map decode failed key={imageCacheKey}");
                     return null;
                 }
 
@@ -423,9 +429,12 @@ namespace NeeView
                 return false;
             }
 
-            if (!TryReadDoubleAttribute(text, "hdrgm:GainMapMax", out var gainMapMax))
+            var gainMapMaxFound = TryReadDoubleAttribute(text, "hdrgm:GainMapMax", out var gainMapMax);
+            if (!gainMapMaxFound)
             {
-                return false;
+                // Some gain-map files omit optional hdrgm tuning values.
+                // Keep HDR path alive with conservative defaults rather than falling back to SDR.
+                gainMapMax = 1.0;
             }
 
             var gainMapMin = TryReadDoubleAttribute(text, "hdrgm:GainMapMin", out var min) ? min : 0.0;
@@ -433,6 +442,11 @@ namespace NeeView
             var offsetSdr = TryReadDoubleAttribute(text, "hdrgm:OffsetSDR", out var os) ? os : 0.0;
             var offsetHdr = TryReadDoubleAttribute(text, "hdrgm:OffsetHDR", out var oh) ? oh : 0.0;
             var gainMapLength = TryReadGainMapLength(text, out var len) ? len : 0;
+
+            if (!gainMapMaxFound)
+            {
+                Trace.WriteLine($"HDR: UltraHdr metadata fallback defaults applied. len={gainMapLength}, min={gainMapMin}, max={gainMapMax}, gamma={gamma}");
+            }
 
             metadata = new UltraHdrMetadata(gainMapMin, gainMapMax, gamma, offsetSdr, offsetHdr, gainMapLength);
             return true;

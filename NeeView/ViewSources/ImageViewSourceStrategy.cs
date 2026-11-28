@@ -12,7 +12,6 @@ namespace NeeView
     {
         private readonly Picture _picture;
         private bool? _lastHdrRequested;
-        private bool? _lastAdvancedColorEnabled;
 
 
         public ImageViewSourceStrategy(IPictureSource pictureSource)
@@ -32,8 +31,7 @@ namespace NeeView
             }
 
             var hdrRequested = Config.Current.Image.Standard.IsHdrDisplayEnabled;
-            var advancedColorEnabled = HdrDisplayEnvironment.GetCurrentProfile().IsAdvancedColorEnabled;
-            if (_lastHdrRequested != hdrRequested || _lastAdvancedColorEnabled != advancedColorEnabled)
+            if (_lastHdrRequested != hdrRequested)
             {
                 return false;
             }
@@ -71,12 +69,10 @@ namespace NeeView
                     // Returning empty data lets the loader retry on the next update without process termination.
                     Trace.WriteLine($"HDRDBG: ImageViewSourceStrategy image is null after CreateImageSourceAsync. created={isCreated}, size={size}");
                     _lastHdrRequested = null;
-                    _lastAdvancedColorEnabled = null;
                     return new DataSource(null, 0, null);
                 }
 
                 _lastHdrRequested = Config.Current.Image.Standard.IsHdrDisplayEnabled;
-                _lastAdvancedColorEnabled = HdrDisplayEnvironment.GetCurrentProfile().IsAdvancedColorEnabled;
                 return new DataSource(new ImageViewData(_picture.ImageSource), _picture.GetMemorySize(), null);
             }
             else
@@ -89,7 +85,6 @@ namespace NeeView
         {
             _picture.ClearImageSource();
             _lastHdrRequested = null;
-            _lastAdvancedColorEnabled = null;
         }
     }
 }

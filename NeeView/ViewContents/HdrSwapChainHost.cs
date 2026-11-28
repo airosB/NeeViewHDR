@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -10,6 +11,7 @@ using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Vortice.D3DCompiler;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
@@ -52,6 +54,9 @@ namespace NeeView
         private static readonly ConditionalWeakTable<BitmapSource, HalfBufferCache> _prewarmedHalfBuffers = new();
         private static readonly Queue<WeakReference<BitmapSource>> _prewarmOrder = new();
         private static readonly ConditionalWeakTable<BitmapSource, UltraHdrImageProcessor.UltraHdrGpuPayload> _ultraHdrPayloads = new();
+        private static readonly ConcurrentDictionary<string, UltraHdrImageProcessor.UltraHdrGpuPayload> _ultraHdrPayloadByKey = new(StringComparer.Ordinal);
+        private static readonly ConcurrentQueue<string> _ultraHdrPayloadKeyOrder = new();
+        private const int UltraHdrPayloadKeyCacheLimit = 512;
         private static ID3D11Device? _sharedDevice;
         private static ID3D11DeviceContext? _sharedContext;
         private static int _sharedDeviceRefCount;
@@ -67,8 +72,11 @@ namespace NeeView
         private BitmapSource? _sourceTextureBitmapRef;
         private bool _isSourceTextureBgra8;
         private UltraHdrImageProcessor.UltraHdrGpuPayload? _currentUltraHdrPayload;
+        private string? _currentUltraHdrPayloadKey;
         private BitmapSource? _currentBitmap;
         private Int32Rect? _currentSourceRect;
+        private string _lastUploadMode = "none";
+        private string _lastUploadCacheInfo = "n/a";
 
         private ID3D11VertexShader? _vertexShader;
         private ID3D11PixelShader? _pixelShader;
@@ -86,6 +94,21 @@ namespace NeeView
         private bool _disposed;
         private long _nextRequestId;
         private long _currentRequestId;
+        private string? _lastLoggedRenderPath;
+        private bool _isDeferredPresentQueued;
+        private int _deferredPresentRetryCount;
+        private DispatcherTimer? _deferredPresentTimer;
+        private string _deferredPresentReason = "unknown";
+
+        private const int MaxDeferredPresentRetries = 24;
+        private static readonly TimeSpan DeferredPresentRetryInterval = TimeSpan.FromMilliseconds(16.0);
+
+        private enum UltraHdrPayloadCacheSource
+        {
+            None,
+            BitmapRef,
+            PayloadKey,
+        }
 
         public event EventHandler? FirstFramePresented;
         public event EventHandler<HdrFramePresentedEventArgs>? FramePresented;
@@ -131,6 +154,21 @@ namespace NeeView
 
         internal static void RegisterUltraHdrPayload(BitmapSource bitmap, UltraHdrImageProcessor.UltraHdrGpuPayload payload)
         {
+            RegisterUltraHdrPayload(bitmap, payload, null);
+        }
+
+        internal static string CreateUltraHdrPayloadKey(string? entryFullName, int width, int height)
+        {
+            if (string.IsNullOrWhiteSpace(entryFullName) || width <= 0 || height <= 0)
+            {
+                return string.Empty;
+            }
+
+            return string.Concat(entryFullName, "|", width, "x", height);
+        }
+
+        internal static void RegisterUltraHdrPayload(BitmapSource bitmap, UltraHdrImageProcessor.UltraHdrGpuPayload payload, string? payloadKey)
+        {
             if (bitmap is null || payload is null)
             {
                 return;
@@ -140,10 +178,30 @@ namespace NeeView
             {
                 _ultraHdrPayloads.Remove(bitmap);
                 _ultraHdrPayloads.Add(bitmap, payload);
+
+                if (!string.IsNullOrEmpty(payloadKey))
+                {
+                    _ultraHdrPayloadByKey[payloadKey] = payload;
+                    _ultraHdrPayloadKeyOrder.Enqueue(payloadKey);
+                    TrimUltraHdrPayloadKeyCache();
+                }
+            }
+        }
+
+        private static void TrimUltraHdrPayloadKeyCache()
+        {
+            while (_ultraHdrPayloadByKey.Count > UltraHdrPayloadKeyCacheLimit && _ultraHdrPayloadKeyOrder.TryDequeue(out var key))
+            {
+                _ultraHdrPayloadByKey.TryRemove(key, out _);
             }
         }
 
         internal static bool HasUltraHdrPayload(BitmapSource bitmap)
+        {
+            return HasUltraHdrPayload(bitmap, null);
+        }
+
+        internal static bool HasUltraHdrPayload(BitmapSource bitmap, string? payloadKey)
         {
             if (bitmap is null)
             {
@@ -152,13 +210,34 @@ namespace NeeView
 
             lock (_prewarmLock)
             {
-                return _ultraHdrPayloads.TryGetValue(bitmap, out _);
+                if (_ultraHdrPayloads.TryGetValue(bitmap, out _))
+                {
+                    return true;
+                }
+
+                if (!string.IsNullOrEmpty(payloadKey))
+                {
+                    return _ultraHdrPayloadByKey.ContainsKey(payloadKey);
+                }
+
+                return false;
             }
         }
 
         internal static bool TryGetUltraHdrPayload(BitmapSource bitmap, out UltraHdrImageProcessor.UltraHdrGpuPayload? payload)
         {
+            return TryGetUltraHdrPayload(bitmap, null, out payload);
+        }
+
+        internal static bool TryGetUltraHdrPayload(BitmapSource bitmap, string? payloadKey, out UltraHdrImageProcessor.UltraHdrGpuPayload? payload)
+        {
+            return TryGetUltraHdrPayload(bitmap, payloadKey, out payload, out _);
+        }
+
+        private static bool TryGetUltraHdrPayload(BitmapSource bitmap, string? payloadKey, out UltraHdrImageProcessor.UltraHdrGpuPayload? payload, out UltraHdrPayloadCacheSource cacheSource)
+        {
             payload = null;
+            cacheSource = UltraHdrPayloadCacheSource.None;
 
             if (bitmap is null)
             {
@@ -170,6 +249,16 @@ namespace NeeView
                 if (_ultraHdrPayloads.TryGetValue(bitmap, out var resolved))
                 {
                     payload = resolved;
+                    cacheSource = UltraHdrPayloadCacheSource.BitmapRef;
+                    return true;
+                }
+
+                if (!string.IsNullOrEmpty(payloadKey) && _ultraHdrPayloadByKey.TryGetValue(payloadKey, out resolved))
+                {
+                    _ultraHdrPayloads.Remove(bitmap);
+                    _ultraHdrPayloads.Add(bitmap, resolved);
+                    payload = resolved;
+                    cacheSource = UltraHdrPayloadCacheSource.PayloadKey;
                     return true;
                 }
             }
@@ -220,6 +309,13 @@ namespace NeeView
             InitializeDevice();
             InitializeShaderPipeline();
             Trace.WriteLine($"HDRDBG: BuildWindowCore completed hwnd=0x{_source.Handle.ToInt64():X}, shaderAvailable={_isShaderPipelineAvailable}");
+
+            if (_currentBitmap is not null)
+            {
+                Trace.WriteLine("HDRDBG: BuildWindowCore presenting pending bitmap.");
+                PresentCurrentBitmap();
+            }
+
             return new HandleRef(this, _source.Handle);
         }
 
@@ -227,21 +323,25 @@ namespace NeeView
         {
             Trace.WriteLine($"HDRDBG: DestroyWindowCore hwnd=0x{hwnd.Handle.ToInt64():X}");
             _hasPresentedFrame = false;
+            _deferredPresentTimer?.Stop();
+            _isDeferredPresentQueued = false;
             ReleaseDevice();
             _source?.Dispose();
             _source = null;
         }
 
-        public long PresentBitmap(BitmapSource bitmap, Int32Rect? sourceRect = null, bool preferHdrPresentation = true)
+        public long PresentBitmap(BitmapSource bitmap, Int32Rect? sourceRect = null, bool preferHdrPresentation = true, string? ultraHdrPayloadKey = null)
         {
             _currentBitmap = bitmap;
             _currentSourceRect = sourceRect;
             _preferHdrPresentation = preferHdrPresentation;
+            _currentUltraHdrPayloadKey = ultraHdrPayloadKey;
             _currentRequestId = unchecked(++_nextRequestId);
 
             if (_disposed || _source is null || _device is null || _context is null)
             {
                 Trace.WriteLine($"HDRDBG: PresentBitmap skipped disposed={_disposed}, sourceNull={_source is null}, deviceNull={_device is null}, contextNull={_context is null}");
+                ScheduleDeferredPresent("PresentBitmapSkipped");
                 return _currentRequestId;
             }
 
@@ -313,9 +413,13 @@ namespace NeeView
                 var outputWidth = (int)backBufferDesc.Width;
                 var outputHeight = (int)backBufferDesc.Height;
 
+                string renderPath;
                 if (_isShaderPipelineAvailable && TryRenderWithShader(backBuffer, sourceRect, bitmap.PixelWidth, bitmap.PixelHeight, outputWidth, outputHeight))
                 {
                     // Shader path rendered.
+                    renderPath = _currentUltraHdrPayload is null
+                        ? "shader-scrgb"
+                        : "shader-ultrahdr";
                 }
                 else
                 {
@@ -329,10 +433,17 @@ namespace NeeView
                     {
                         _context.CopyResource(backBuffer, _sourceTexture);
                     }
+
+                    renderPath = "copy-fallback";
                 }
 
+                LogRenderPathTransition(renderPath, outputWidth, outputHeight, sourceRect);
+
                 _swapChain.Present(1, PresentFlags.None);
-                Trace.WriteLine($"HDR: PresentCurrentBitmap done request={_currentRequestId}, elapsed={watch.ElapsedMilliseconds}ms");
+                _deferredPresentRetryCount = 0;
+                _isDeferredPresentQueued = false;
+                _deferredPresentTimer?.Stop();
+                Trace.WriteLine($"HDR: PresentCurrentBitmap done request={_currentRequestId}, elapsed={watch.ElapsedMilliseconds}ms, uploadMode={_lastUploadMode}, cache={_lastUploadCacheInfo}");
                 FramePresented?.Invoke(this, new HdrFramePresentedEventArgs(bitmap, _currentRequestId));
                 if (!_hasPresentedFrame)
                 {
@@ -352,7 +463,77 @@ namespace NeeView
             catch (Exception ex)
             {
                 Trace.WriteLine($"HDR: PresentCurrentBitmap failed. {ex.Message}");
+                ScheduleDeferredPresent("PresentCurrentBitmapFailed");
             }
+        }
+
+        private void ScheduleDeferredPresent(string reason)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (_deferredPresentRetryCount >= MaxDeferredPresentRetries)
+            {
+                return;
+            }
+
+            _deferredPresentReason = reason;
+            EnsureDeferredPresentTimer();
+
+            if (_deferredPresentTimer is null)
+            {
+                return;
+            }
+
+            if (_isDeferredPresentQueued)
+            {
+                return;
+            }
+
+            _isDeferredPresentQueued = true;
+            _deferredPresentTimer.Start();
+        }
+
+        private void EnsureDeferredPresentTimer()
+        {
+            if (_deferredPresentTimer is not null)
+            {
+                return;
+            }
+
+            _deferredPresentTimer = new DispatcherTimer(DeferredPresentRetryInterval, DispatcherPriority.Render, OnDeferredPresentTimerTick, Dispatcher);
+            _deferredPresentTimer.Stop();
+        }
+
+        private void OnDeferredPresentTimerTick(object? sender, EventArgs e)
+        {
+            _deferredPresentTimer?.Stop();
+            _isDeferredPresentQueued = false;
+
+            if (_disposed || _currentBitmap is null)
+            {
+                return;
+            }
+
+            if (_source is null || _device is null || _context is null)
+            {
+                _deferredPresentRetryCount++;
+                Trace.WriteLine($"HDRDBG: DeferredPresent retry={_deferredPresentRetryCount}/{MaxDeferredPresentRetries}, reason={_deferredPresentReason}, sourceNull={_source is null}, deviceNull={_device is null}, contextNull={_context is null}");
+
+                if (_deferredPresentRetryCount >= MaxDeferredPresentRetries)
+                {
+                    Trace.WriteLine($"HDRDBG: DeferredPresent give up reason={_deferredPresentReason}");
+                    return;
+                }
+
+                ScheduleDeferredPresent("DeferredNotReady");
+                return;
+            }
+
+            Trace.WriteLine($"HDRDBG: DeferredPresent execute reason={_deferredPresentReason}");
+            PresentCurrentBitmap();
         }
 
         private (int Width, int Height) GetPreferredSwapChainSize(int fallbackWidth, int fallbackHeight)
@@ -378,6 +559,19 @@ namespace NeeView
             var height = Math.Max(1, (int)Math.Ceiling(point.Y));
 
             return (width, height);
+        }
+
+        private void LogRenderPathTransition(string renderPath, int outputWidth, int outputHeight, Int32Rect? sourceRect)
+        {
+            if (_lastLoggedRenderPath == renderPath)
+            {
+                return;
+            }
+
+            _lastLoggedRenderPath = renderPath;
+            Trace.WriteLine(
+                $"HDRPATH: mode={renderPath}, request={_currentRequestId}, output={outputWidth}x{outputHeight}, sourceRect={(sourceRect?.ToString() ?? "null")}, " +
+                $"preferHdr={_preferHdrPresentation}, colorSpace={_lastColorSpaceApplyResult}, shader={_isShaderPipelineAvailable}");
         }
 
         private bool IsReadyToShowFirstFrame()
@@ -769,9 +963,14 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 return;
             }
 
-            var hasUltraHdrPayload = TryGetUltraHdrPayload(bitmap, out var payload);
+            var hasUltraHdrPayload = TryGetUltraHdrPayload(bitmap, _currentUltraHdrPayloadKey, out var payload, out var payloadCacheSource);
             if (ReferenceEquals(_sourceTextureBitmapRef, bitmap) && _sourceTexture is not null && (!hasUltraHdrPayload || _gainTexture is not null))
             {
+                _lastUploadMode = _isSourceTextureBgra8 ? "UltraHDR" : "scRGB-half";
+                _lastUploadCacheInfo = hasUltraHdrPayload
+                    ? $"texture-reuse,payload={payloadCacheSource}"
+                    : "texture-reuse,payload=None";
+                Trace.WriteLine($"HDRCACHE: request={_currentRequestId}, mode={_lastUploadMode}, {_lastUploadCacheInfo}");
                 return;
             }
 
@@ -853,6 +1052,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 _currentUltraHdrPayload = payload;
                 _isSourceTextureBgra8 = true;
                 _sourceTextureBitmapRef = bitmap;
+                _lastUploadMode = "UltraHDR";
+                _lastUploadCacheInfo = $"texture-recreate,payload={payloadCacheSource}";
+                Trace.WriteLine($"HDRCACHE: request={_currentRequestId}, mode={_lastUploadMode}, {_lastUploadCacheInfo}");
                 Trace.WriteLine($"HDR: GPU upload mode=UltraHDR base={bitmap.PixelWidth}x{bitmap.PixelHeight}, gain={gain.PixelWidth}x{gain.PixelHeight}, elapsed={uploadWatch.ElapsedMilliseconds}ms");
                 return;
             }
@@ -863,17 +1065,21 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
             Half[] halfData;
             uint rowPitch;
+            var prewarmState = "n/a";
             if (ReferenceEquals(source, bitmap) && TryGetPrewarmedHalfBuffer(bitmap, out var prewarmed) && prewarmed is not null)
             {
                 halfData = prewarmed.Data;
                 rowPitch = prewarmed.RowPitch;
+                prewarmState = "hit";
             }
             else
             {
                 (halfData, rowPitch) = CreateHalfBuffer(source);
+                prewarmState = ReferenceEquals(source, bitmap) ? "miss" : "not-applicable";
                 if (ReferenceEquals(source, bitmap))
                 {
                     SetPrewarmedHalfBuffer(bitmap, new HalfBufferCache(halfData, rowPitch, source.PixelWidth, source.PixelHeight));
+                    prewarmState = "miss->store";
                 }
             }
 
@@ -899,6 +1105,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 _sourceShaderResourceView = _device.CreateShaderResourceView(_sourceTexture, null);
                 _sourceTextureBitmapRef = bitmap;
                 _isSourceTextureBgra8 = false;
+                _lastUploadMode = "scRGB-half";
+                _lastUploadCacheInfo = $"texture-recreate,prewarm={prewarmState}";
+                Trace.WriteLine($"HDRCACHE: request={_currentRequestId}, mode={_lastUploadMode}, {_lastUploadCacheInfo}");
                 Trace.WriteLine($"HDR: GPU upload mode=scRGB-half size={source.PixelWidth}x{source.PixelHeight}, elapsed={uploadWatch.ElapsedMilliseconds}ms");
             }
             finally
@@ -928,6 +1137,17 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                         {
                             Trace.WriteLine($"HDRDBG: Reuse swapchain and update colorspace. preferHdr={_preferHdrPresentation}");
                             _lastColorSpaceApplyResult = TrySetColorSpace(_swapChain);
+                            _swapChainHdrPreference = _preferHdrPresentation;
+                        }
+                        else if (ShouldRetryHdrColorSpace())
+                        {
+                            var retryResult = TrySetColorSpace(_swapChain);
+                            if (retryResult != _lastColorSpaceApplyResult)
+                            {
+                                Trace.WriteLine($"HDR: Reuse swapchain HDR colorspace retried. prev={_lastColorSpaceApplyResult}, next={retryResult}");
+                            }
+
+                            _lastColorSpaceApplyResult = retryResult;
                             _swapChainHdrPreference = _preferHdrPresentation;
                         }
                         else
@@ -994,6 +1214,17 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 Trace.WriteLine($"HDR: SwapChain fallback result={retryResult}");
 
             }
+        }
+
+        private bool ShouldRetryHdrColorSpace()
+        {
+            if (!_preferHdrPresentation)
+            {
+                return false;
+            }
+
+            return _lastColorSpaceApplyResult != ColorSpaceApplyResult.Hdr10
+                && _lastColorSpaceApplyResult != ColorSpaceApplyResult.HdrScRgb;
         }
 
         private Format GetDesiredSwapChainFormat()
@@ -1252,6 +1483,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
             _sourceTextureBitmapRef = null;
             _currentUltraHdrPayload = null;
+            _currentUltraHdrPayloadKey = null;
             _isSourceTextureBgra8 = false;
             _currentBitmap = null;
             _currentSourceRect = null;
@@ -1271,7 +1503,12 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             _lastColorSpaceApplyResult = ColorSpaceApplyResult.None;
             _paperWhiteNits = 80.0f;
             _preferHdrPresentation = true;
+            _lastLoggedRenderPath = null;
             _swapChainHdrPreference = null;
+            _deferredPresentRetryCount = 0;
+            _deferredPresentReason = "unknown";
+            _isDeferredPresentQueued = false;
+            _deferredPresentTimer?.Stop();
 
             lock (_sharedDeviceLock)
             {
