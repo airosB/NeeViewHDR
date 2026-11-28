@@ -51,6 +51,7 @@ namespace NeeView
         private static readonly object _prewarmLock = new();
         private static readonly ConditionalWeakTable<BitmapSource, HalfBufferCache> _prewarmedHalfBuffers = new();
         private static readonly Queue<WeakReference<BitmapSource>> _prewarmOrder = new();
+        private static readonly ConditionalWeakTable<BitmapSource, UltraHdrImageProcessor.UltraHdrGpuPayload> _ultraHdrPayloads = new();
         private static ID3D11Device? _sharedDevice;
         private static ID3D11DeviceContext? _sharedContext;
         private static int _sharedDeviceRefCount;
@@ -61,7 +62,11 @@ namespace NeeView
         private IDXGISwapChain1? _swapChain;
         private ID3D11Texture2D? _sourceTexture;
         private ID3D11ShaderResourceView? _sourceShaderResourceView;
+        private ID3D11Texture2D? _gainTexture;
+        private ID3D11ShaderResourceView? _gainShaderResourceView;
         private BitmapSource? _sourceTextureBitmapRef;
+        private bool _isSourceTextureBgra8;
+        private UltraHdrImageProcessor.UltraHdrGpuPayload? _currentUltraHdrPayload;
         private BitmapSource? _currentBitmap;
         private Int32Rect? _currentSourceRect;
 
@@ -124,6 +129,54 @@ namespace NeeView
             }
         }
 
+        internal static void RegisterUltraHdrPayload(BitmapSource bitmap, UltraHdrImageProcessor.UltraHdrGpuPayload payload)
+        {
+            if (bitmap is null || payload is null)
+            {
+                return;
+            }
+
+            lock (_prewarmLock)
+            {
+                _ultraHdrPayloads.Remove(bitmap);
+                _ultraHdrPayloads.Add(bitmap, payload);
+            }
+        }
+
+        internal static bool HasUltraHdrPayload(BitmapSource bitmap)
+        {
+            if (bitmap is null)
+            {
+                return false;
+            }
+
+            lock (_prewarmLock)
+            {
+                return _ultraHdrPayloads.TryGetValue(bitmap, out _);
+            }
+        }
+
+        internal static bool TryGetUltraHdrPayload(BitmapSource bitmap, out UltraHdrImageProcessor.UltraHdrGpuPayload? payload)
+        {
+            payload = null;
+
+            if (bitmap is null)
+            {
+                return false;
+            }
+
+            lock (_prewarmLock)
+            {
+                if (_ultraHdrPayloads.TryGetValue(bitmap, out var resolved))
+                {
+                    payload = resolved;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         private static bool IsShaderPathEnabled()
         {
             // Kill switch for emergency fallback without rebuild.
@@ -147,6 +200,8 @@ namespace NeeView
         {
             public Vector4 UvRect;
             public Vector4 OutputParams;
+            public Vector4 GainParams0;
+            public Vector4 GainParams1;
         }
 
         protected override HandleRef BuildWindowCore(HandleRef hwndParent)
@@ -222,6 +277,7 @@ namespace NeeView
         {
             try
             {
+                var watch = Stopwatch.StartNew();
                 var bitmap = _currentBitmap;
                 if (bitmap is null || _source is null || _device is null || _context is null)
                 {
@@ -276,6 +332,7 @@ namespace NeeView
                 }
 
                 _swapChain.Present(1, PresentFlags.None);
+                Trace.WriteLine($"HDR: PresentCurrentBitmap done request={_currentRequestId}, elapsed={watch.ElapsedMilliseconds}ms");
                 FramePresented?.Invoke(this, new HdrFramePresentedEventArgs(bitmap, _currentRequestId));
                 if (!_hasPresentedFrame)
                 {
@@ -343,6 +400,7 @@ namespace NeeView
 
             try
             {
+                var watch = Stopwatch.StartNew();
                 var u0 = 0.0f;
                 var v0 = 0.0f;
                 var u1 = 1.0f;
@@ -369,23 +427,52 @@ namespace NeeView
                 var constants = new PixelShaderConstants()
                 {
                     UvRect = new Vector4(u0, v0, u1, v1),
-                    OutputParams = new Vector4(_useHdr10Output ? 1.0f : 0.0f, _paperWhiteNits, _applySdrToneMap ? 1.0f : 0.0f, 0.0f),
+                    OutputParams = new Vector4(
+                        _useHdr10Output ? 1.0f : 0.0f,
+                        _paperWhiteNits,
+                        _applySdrToneMap ? 1.0f : 0.0f,
+                        _isSourceTextureBgra8 ? 1.0f : 0.0f),
+                    GainParams0 = _currentUltraHdrPayload is null
+                        ? Vector4.Zero
+                        : new Vector4(
+                            (float)_currentUltraHdrPayload.GainMapMin,
+                            (float)_currentUltraHdrPayload.GainMapMax,
+                            (float)Math.Max(_currentUltraHdrPayload.Gamma, 0.0001),
+                            (float)_currentUltraHdrPayload.OffsetSdr),
+                    GainParams1 = _currentUltraHdrPayload is null
+                        ? Vector4.Zero
+                        : new Vector4(
+                            (float)_currentUltraHdrPayload.OffsetHdr,
+                            1.0f,
+                            0.0f,
+                            0.0f),
                 };
                 _context.UpdateSubresource(in constants, _pixelConstantBuffer, 0, 0, 0, null);
                 _context.PSSetConstantBuffer(0, _pixelConstantBuffer);
 
                 _context.PSSetShaderResource(0, _sourceShaderResourceView);
+                if (_gainShaderResourceView is not null)
+                {
+                    _context.PSSetShaderResource(1, _gainShaderResourceView);
+                }
+                else
+                {
+                    _context.PSSetShaderResources(1, Array.Empty<ID3D11ShaderResourceView>());
+                }
                 _context.PSSetSamplers(0, new[] { _samplerState });
                 _context.Draw(3, 0);
 
                 // Unbind SRV to avoid lifetime hazards when source texture is recreated.
                 _context.PSSetShaderResources(0, Array.Empty<ID3D11ShaderResourceView>());
+                _context.PSSetShaderResources(1, Array.Empty<ID3D11ShaderResourceView>());
 
                 if (!_isShaderRenderLogged)
                 {
                     _isShaderRenderLogged = true;
                     Trace.WriteLine("HDR: Shader render succeeded.");
                 }
+
+                Trace.WriteLine($"HDR: Shader render frame elapsed={watch.ElapsedMilliseconds}ms, ultraHdr={_currentUltraHdrPayload is not null}, hdr10={_useHdr10Output}");
 
                 return true;
             }
@@ -442,12 +529,22 @@ PS_INPUT main(uint vertexId : SV_VertexID)
 
             const string pixelShaderSource = @"
 Texture2D inputTexture : register(t0);
+Texture2D gainTexture : register(t1);
 SamplerState inputSampler : register(s0);
 cbuffer PixelConstants : register(b0)
 {
     float4 uvRect;
     float4 outputParams;
+    float4 gainParams0;
+    float4 gainParams1;
 };
+
+float3 SrgbToLinear(float3 c)
+{
+    float3 low = c / 12.92;
+    float3 high = pow((c + 0.055) / 1.055, 2.4);
+    return lerp(low, high, step(0.04045, c));
+}
 
 float3 Rec709ToRec2020(float3 c)
 {
@@ -477,6 +574,29 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     float2 sampleUv = lerp(uvRect.xy, uvRect.zw, uv);
     float4 sampled = inputTexture.Sample(inputSampler, sampleUv);
     float3 linear709 = max(sampled.rgb, 0.0);
+
+    if (gainParams1.y > 0.5)
+    {
+        if (outputParams.w > 0.5)
+        {
+            linear709 = SrgbToLinear(saturate(sampled.rgb));
+        }
+
+        float gainValue = gainTexture.Sample(inputSampler, sampleUv).r;
+        float gainMin = gainParams0.x;
+        float gainMax = gainParams0.y;
+        float gamma = max(gainParams0.z, 0.0001);
+        float offsetSdr = gainParams0.w;
+        float offsetHdr = gainParams1.x;
+
+        float weight = gamma == 1.0 ? gainValue : pow(gainValue, gamma);
+        float gainLog2 = gainMin + (gainMax - gainMin) * weight;
+        float scale = exp2(gainLog2);
+        linear709 = max((linear709 + offsetSdr) * scale - offsetHdr, 0.0);
+
+        // Keep highlight details for HDR path.
+        linear709 = min(linear709, 125.0);
+    }
 
     if (outputParams.x > 0.5)
     {
@@ -631,6 +751,17 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             }
         }
 
+        private static (byte[] Data, uint RowPitch) CreateBgra8Buffer(BitmapSource source)
+        {
+            var bitmap = source.Format == System.Windows.Media.PixelFormats.Bgra32
+                ? source
+                : new FormatConvertedBitmap(source, System.Windows.Media.PixelFormats.Bgra32, null, 0);
+            var rowPitch = checked((uint)(bitmap.PixelWidth * 4));
+            var buffer = new byte[checked((int)(rowPitch * (uint)bitmap.PixelHeight))];
+            bitmap.CopyPixels(buffer, (int)rowPitch, 0);
+            return (buffer, rowPitch);
+        }
+
         private void EnsureSourceTexture(BitmapSource bitmap)
         {
             if (_device is null)
@@ -638,15 +769,93 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 return;
             }
 
-            if (ReferenceEquals(_sourceTextureBitmapRef, bitmap) && _sourceTexture is not null)
+            var hasUltraHdrPayload = TryGetUltraHdrPayload(bitmap, out var payload);
+            if (ReferenceEquals(_sourceTextureBitmapRef, bitmap) && _sourceTexture is not null && (!hasUltraHdrPayload || _gainTexture is not null))
             {
                 return;
             }
 
+            var uploadWatch = Stopwatch.StartNew();
             _sourceShaderResourceView?.Dispose();
             _sourceShaderResourceView = null;
             _sourceTexture?.Dispose();
             _sourceTexture = null;
+            _gainShaderResourceView?.Dispose();
+            _gainShaderResourceView = null;
+            _gainTexture?.Dispose();
+            _gainTexture = null;
+            _currentUltraHdrPayload = null;
+            _isSourceTextureBgra8 = false;
+
+            if (hasUltraHdrPayload)
+            {
+                var (bgraData, bgraRowPitch) = CreateBgra8Buffer(bitmap);
+
+                var sourceDesc = new Texture2DDescription()
+                {
+                    Width = checked((uint)bitmap.PixelWidth),
+                    Height = checked((uint)bitmap.PixelHeight),
+                    ArraySize = 1,
+                    MipLevels = 1,
+                    Format = Format.B8G8R8A8_UNorm,
+                    SampleDescription = new SampleDescription(1, 0),
+                    Usage = ResourceUsage.Default,
+                    BindFlags = BindFlags.ShaderResource,
+                    CPUAccessFlags = CpuAccessFlags.None,
+                    MiscFlags = ResourceOptionFlags.None,
+                };
+
+                var sourceHandle = GCHandle.Alloc(bgraData, GCHandleType.Pinned);
+                try
+                {
+                    var sourceBox = new SubresourceData(sourceHandle.AddrOfPinnedObject(), bgraRowPitch, bgraRowPitch * (uint)bitmap.PixelHeight);
+                    _sourceTexture = _device.CreateTexture2D(sourceDesc, new[] { sourceBox });
+                    _sourceShaderResourceView = _device.CreateShaderResourceView(_sourceTexture, null);
+                }
+                finally
+                {
+                    sourceHandle.Free();
+                }
+
+                var gain = payload!.GainMapBitmap.Format == PixelFormats.Gray8
+                    ? payload.GainMapBitmap
+                    : new FormatConvertedBitmap(payload.GainMapBitmap, PixelFormats.Gray8, null, 0);
+                var gainRowPitch = checked((uint)gain.PixelWidth);
+                var gainBuffer = new byte[gain.PixelWidth * gain.PixelHeight];
+                gain.CopyPixels(gainBuffer, (int)gainRowPitch, 0);
+
+                var gainDesc = new Texture2DDescription()
+                {
+                    Width = checked((uint)gain.PixelWidth),
+                    Height = checked((uint)gain.PixelHeight),
+                    ArraySize = 1,
+                    MipLevels = 1,
+                    Format = Format.R8_UNorm,
+                    SampleDescription = new SampleDescription(1, 0),
+                    Usage = ResourceUsage.Default,
+                    BindFlags = BindFlags.ShaderResource,
+                    CPUAccessFlags = CpuAccessFlags.None,
+                    MiscFlags = ResourceOptionFlags.None,
+                };
+
+                var gainHandle = GCHandle.Alloc(gainBuffer, GCHandleType.Pinned);
+                try
+                {
+                    var gainBox = new SubresourceData(gainHandle.AddrOfPinnedObject(), gainRowPitch, gainRowPitch * (uint)gain.PixelHeight);
+                    _gainTexture = _device.CreateTexture2D(gainDesc, new[] { gainBox });
+                    _gainShaderResourceView = _device.CreateShaderResourceView(_gainTexture, null);
+                }
+                finally
+                {
+                    gainHandle.Free();
+                }
+
+                _currentUltraHdrPayload = payload;
+                _isSourceTextureBgra8 = true;
+                _sourceTextureBitmapRef = bitmap;
+                Trace.WriteLine($"HDR: GPU upload mode=UltraHDR base={bitmap.PixelWidth}x{bitmap.PixelHeight}, gain={gain.PixelWidth}x{gain.PixelHeight}, elapsed={uploadWatch.ElapsedMilliseconds}ms");
+                return;
+            }
 
             var source = bitmap.Format == System.Windows.Media.PixelFormats.Rgba128Float
                 ? bitmap
@@ -689,6 +898,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 _sourceTexture = _device.CreateTexture2D(desc, new[] { dataBox });
                 _sourceShaderResourceView = _device.CreateShaderResourceView(_sourceTexture, null);
                 _sourceTextureBitmapRef = bitmap;
+                _isSourceTextureBgra8 = false;
+                Trace.WriteLine($"HDR: GPU upload mode=scRGB-half size={source.PixelWidth}x{source.PixelHeight}, elapsed={uploadWatch.ElapsedMilliseconds}ms");
             }
             finally
             {
@@ -1034,8 +1245,14 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             _sourceShaderResourceView = null;
             _sourceTexture?.Dispose();
             _sourceTexture = null;
+            _gainShaderResourceView?.Dispose();
+            _gainShaderResourceView = null;
+            _gainTexture?.Dispose();
+            _gainTexture = null;
 
             _sourceTextureBitmapRef = null;
+            _currentUltraHdrPayload = null;
+            _isSourceTextureBgra8 = false;
             _currentBitmap = null;
             _currentSourceRect = null;
 

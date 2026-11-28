@@ -18,6 +18,8 @@ namespace NeeView
     /// </summary>
     internal static class UltraHdrImageProcessor
     {
+        internal sealed record UltraHdrGpuPayload(double GainMapMin, double GainMapMax, double Gamma, double OffsetSdr, double OffsetHdr, BitmapSource GainMapBitmap);
+
         private readonly record struct UltraHdrMetadata(double GainMapMin, double GainMapMax, double Gamma, double OffsetSdr, double OffsetHdr, int GainMapLength);
         private sealed record CachedUltraHdr(UltraHdrMetadata Metadata, BitmapSource GainMapBitmap, long SizeBytes);
 
@@ -111,6 +113,78 @@ namespace NeeView
                 var result = CreateScRgbBitmap(sourceBitmap, gainMap, metadata, displayProfile, preferHighlightPreservation);
                 SetFinalBitmapCache(finalCacheKey, result);
                 return result;
+            }
+        }
+
+        internal static UltraHdrGpuPayload? TryCreateGpuPayload(Stream sourceStream, BitmapSource sourceBitmap, string? cacheKey = null)
+        {
+            if (sourceStream is null || sourceBitmap is null)
+            {
+                return null;
+            }
+
+            if (!sourceStream.CanSeek)
+            {
+                return null;
+            }
+
+            if (sourceBitmap.PixelWidth <= 0 || sourceBitmap.PixelHeight <= 0)
+            {
+                return null;
+            }
+
+            var watch = Stopwatch.StartNew();
+            var imageCacheKey = CreateCacheKey(cacheKey, sourceBitmap.PixelWidth, sourceBitmap.PixelHeight);
+
+            lock (GetProcessLock(imageCacheKey))
+            {
+                if (!string.IsNullOrEmpty(imageCacheKey) && _cache.TryGetValue(imageCacheKey, out var cached))
+                {
+                    Trace.WriteLine($"HDR: UltraHdr GPU payload cache hit key={imageCacheKey}, elapsed={watch.ElapsedMilliseconds}ms");
+                    return new UltraHdrGpuPayload(
+                        cached.Metadata.GainMapMin,
+                        cached.Metadata.GainMapMax,
+                        cached.Metadata.Gamma,
+                        cached.Metadata.OffsetSdr,
+                        cached.Metadata.OffsetHdr,
+                        cached.GainMapBitmap);
+                }
+
+                var sourceBytes = ReadAllBytes(sourceStream);
+                if (sourceBytes.Length == 0)
+                {
+                    return null;
+                }
+
+                if (!TryParseUltraHdrMetadata(sourceBytes, out var metadata))
+                {
+                    return null;
+                }
+
+                if (!TryExtractGainMapJpeg(sourceBytes, metadata.GainMapLength, out var gainMapBytes))
+                {
+                    return null;
+                }
+
+                var gainMap = DecodeGainMap(gainMapBytes, sourceBitmap.PixelWidth, sourceBitmap.PixelHeight);
+                if (gainMap is null)
+                {
+                    return null;
+                }
+
+                if (!string.IsNullOrEmpty(imageCacheKey))
+                {
+                    SetGainMapCache(imageCacheKey, metadata, gainMap);
+                }
+
+                Trace.WriteLine($"HDR: UltraHdr GPU payload created key={imageCacheKey}, elapsed={watch.ElapsedMilliseconds}ms");
+                return new UltraHdrGpuPayload(
+                    metadata.GainMapMin,
+                    metadata.GainMapMax,
+                    metadata.Gamma,
+                    metadata.OffsetSdr,
+                    metadata.OffsetHdr,
+                    gainMap);
             }
         }
 

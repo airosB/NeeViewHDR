@@ -205,18 +205,22 @@ namespace NeeView
                 return false;
             }
 
-            // Keep SDR sources on the legacy path even when HDR toggle is ON.
-            if (bitmapSource.Format != PixelFormats.Rgba128Float)
-            {
-                return false;
-            }
-
             if (!Config.Current.Image.Standard.IsHdrDisplayEnabled)
             {
                 return false;
             }
 
-            return TrueHdrPresentationProbe.Capability.IsReadyForSwapChainPath;
+            if (!TrueHdrPresentationProbe.Capability.IsReadyForSwapChainPath)
+            {
+                return false;
+            }
+
+            if (bitmapSource.Format == PixelFormats.Rgba128Float)
+            {
+                return true;
+            }
+
+            return HdrSwapChainHost.HasUltraHdrPayload(bitmapSource);
         }
 
     }

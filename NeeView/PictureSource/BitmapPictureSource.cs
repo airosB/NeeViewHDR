@@ -90,33 +90,20 @@ namespace NeeView
 
             if (isHdrDisplayRequested && canUseHdrPipeline)
             {
-                var preferHighlightPreservation = canUseHdrPipeline;
                 Trace.WriteLine($"HDR: AdvancedColor check result={displayProfile.IsAdvancedColorEnabled}, bpc={displayProfile.BitsPerColorChannel}, peak={displayProfile.PeakBrightnessNits:0}nits, detail={displayProfile.Detail}");
-                Trace.WriteLine($"HDR: preferHighlightPreservation={preferHighlightPreservation}");
-
-                var hdrBitmapKey = CreateHdrBitmapKey(bitmapSource, displayProfile, preferHighlightPreservation, isHdrDisplayRequested);
-                var cached = GetCachedHdrBitmap(hdrBitmapKey);
-                if (cached is not null)
-                {
-                    Trace.WriteLine($"HDR: Final HDR bitmap cache hit Entry={ArchiveEntry.EntryLastName}, Key={hdrBitmapKey}");
-                    bitmapSource = cached;
-                    PictureInfo?.SetPixelInfo(bitmapSource);
-                    return bitmapSource;
-                }
 
                 try
                 {
-                    var hdrBitmap = UltraHdrImageProcessor.TryCreateHdrBitmap(stream, bitmapSource, displayProfile, ArchiveEntry.EntryFullName, preferHighlightPreservation);
-                    if (hdrBitmap is not null)
+                    var payload = UltraHdrImageProcessor.TryCreateGpuPayload(stream, bitmapSource, ArchiveEntry.EntryFullName);
+                    if (payload is not null)
                     {
-                        Trace.WriteLine($"HDR: Gain map merged Entry={ArchiveEntry.EntryLastName}, Size={hdrBitmap.PixelWidth}x{hdrBitmap.PixelHeight}, Format={hdrBitmap.Format}");
-                        SetCachedHdrBitmap(hdrBitmapKey, hdrBitmap);
-                        bitmapSource = hdrBitmap;
+                        HdrSwapChainHost.RegisterUltraHdrPayload(bitmapSource, payload);
+                        Trace.WriteLine($"HDR: Registered GPU payload Entry={ArchiveEntry.EntryLastName}, GainMap={payload.GainMapBitmap.PixelWidth}x{payload.GainMapBitmap.PixelHeight}");
                     }
                 }
                 catch (Exception ex)
                 {
-                    Trace.WriteLine($"HDR: Gain map merge failed. Entry={ArchiveEntry.EntryLastName}, Error={ex.Message}");
+                    Trace.WriteLine($"HDR: GPU payload extraction failed. Entry={ArchiveEntry.EntryLastName}, Error={ex.Message}");
                 }
             }
 
