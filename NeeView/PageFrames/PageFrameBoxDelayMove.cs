@@ -18,6 +18,7 @@ namespace NeeView.PageFrames
         private readonly BookPageLoader _loader;
         private readonly PageLoading _pageLoading;
         private CancellationTokenSource? _cancellationTokenSource;
+        private long _moveGeneration;
         private bool _disposedValue;
 
 
@@ -33,6 +34,7 @@ namespace NeeView.PageFrames
         {
             lock (_lock)
             {
+                Interlocked.Increment(ref _moveGeneration);
                 _cancellationTokenSource?.Cancel();
                 _cancellationTokenSource?.Dispose();
                 _cancellationTokenSource = null;
@@ -55,14 +57,16 @@ namespace NeeView.PageFrames
             var lockKey = _pageLoading.Lock();
 
             CancellationToken token;
+            long generation;
             lock (_lock)
             {
                 Cancel();
                 _cancellationTokenSource = new CancellationTokenSource();
                 token = _cancellationTokenSource.Token;
+                generation = Interlocked.Increment(ref _moveGeneration);
             }
 
-            Task.Run(() => MoveToAsync(parameter, container, lockKey, token));
+            Task.Run(() => MoveToAsync(parameter, container, lockKey, generation, token));
         }
 
         /// <summary>
@@ -73,13 +77,22 @@ namespace NeeView.PageFrames
         /// <param name="lockKey"></param>
         /// <param name="token"></param>
         /// <returns></returns>
-        private async Task MoveToAsync(PageFrameMoveParameter parameter, PageFrameContainer container, Locker.Key lockKey, CancellationToken token)
+        private async Task MoveToAsync(PageFrameMoveParameter parameter, PageFrameContainer container, Locker.Key lockKey, long generation, CancellationToken token)
         {
             try
             {
                 _loader.RequestLoad(container.FrameRange, parameter.Direction.ToSign());
                 await container.WaitLoadAsync(token);
-                _ = AppDispatcher.BeginInvoke(() => _box.MoveTo(parameter));
+                token.ThrowIfCancellationRequested();
+                _ = AppDispatcher.BeginInvoke(() =>
+                {
+                    if (generation != Interlocked.Read(ref _moveGeneration))
+                    {
+                        return;
+                    }
+
+                    _box.MoveTo(parameter);
+                });
             }
             catch (OperationCanceledException)
             {

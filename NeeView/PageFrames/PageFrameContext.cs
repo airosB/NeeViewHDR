@@ -56,7 +56,7 @@ namespace NeeView.PageFrames
             _disposables.Add(ImageTrimConfig.SubscribePropertyChanged((s, e) => OnPropertyChanged(nameof(ImageTrimConfig))));
             _disposables.Add(ImageDotKeepConfig.SubscribePropertyChanged((s, e) => OnPropertyChanged(nameof(ImageDotKeepConfig))));
             _disposables.Add(_config.Image.Standard.SubscribePropertyChanged(nameof(ImageStandardConfig.IsAspectRatioEnabled), (s, e) => OnPropertyChanged(nameof(IsAspectRatioEnabled))));
-            _disposables.Add(_config.Image.Standard.SubscribePropertyChanged(nameof(ImageStandardConfig.IsHdrDisplayEnabled), (s, e) => OnPropertyChanged(nameof(IsHdrDisplayEnabled))));
+            _disposables.Add(_config.Image.Standard.SubscribePropertyChanged(nameof(ImageStandardConfig.IsHdrDisplayEnabled), ImageStandardIsHdrDisplayEnabledChanged));
             _disposables.Add(() => _viewScrollContext.Clear());
             _disposables.Add(_slideshow.SubscribePropertyChanged(nameof(SlideShow.IsPlaying), SlideShowIsPlayngChanged));
 
@@ -190,10 +190,22 @@ namespace NeeView.PageFrames
             {
                 PageChangeType = PageMoveType.Scroll;
             }
+            else if (_config.Image.Standard.IsHdrDisplayEnabled)
+            {
+                // Fade path can temporarily surface non-selected containers in HDR.
+                // Keep transition semantics deterministic by forcing scroll mode.
+                PageChangeType = PageMoveType.Scroll;
+            }
             else
             {
                 PageChangeType = _config.Book.IsPanorama ? PageMoveType.Scroll : _slideshow.IsPlaying ? _config.SlideShow.PageMoveType : _config.View.PageMoveType;
             }
+        }
+
+        private void ImageStandardIsHdrDisplayEnabledChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            OnPropertyChanged(nameof(IsHdrDisplayEnabled));
+            UpdatePageChangeType();
         }
 
         private void BookConfig_PropertyChanged(object? sender, PropertyChangedEventArgs e)

@@ -20,6 +20,7 @@ namespace NeeView
     {
         private const int RequiredPresentedFrames = 2;
         private const int RequiredPresentedFramesAfterFirst = 1;
+        private const int RequiredStablePresentedOutputFrames = 1;
         private const int HostRevealDelayFrames = 1;
         private const int FrameDiagnosticsSelectedInterval = 6;
         private const int FrameDiagnosticsBackgroundInterval = 24;
@@ -46,6 +47,9 @@ namespace NeeView
         private long _pendingRequestId;
         private int _postFirstFramePresentedCount;
         private bool _hasFirstFramePresentedForCurrentRequest;
+        private int _lastPresentedOutputWidth;
+        private int _lastPresentedOutputHeight;
+        private int _stablePresentedOutputCount;
         private bool _isReadyForDisplayRaised;
         private bool _hasPresentedFrameAtLeastOnce;
         private Visibility? _lastLoggedFallbackVisibility;
@@ -104,7 +108,10 @@ namespace NeeView
             {
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 VerticalAlignment = VerticalAlignment.Stretch,
-                Fill = BrushImageContentTools.CreateImageBrush(transitionFallbackImage, viewbox, Stretch.Fill),
+                Fill = BrushImageContentTools.CreateImageBrush(
+                    transitionFallbackImage,
+                    viewbox,
+                    initialPreferHdrPresentation ? Stretch.Uniform : Stretch.Fill),
                 Visibility = Visibility.Visible,
                 IsHitTestVisible = false,
             };
@@ -125,7 +132,7 @@ namespace NeeView
 
                 _hasPresentedFrameAtLeastOnce = true;
 
-                OnCurrentFramePresented($"FramePresented(current:{e.RequestId})", isFirstFramePresented: false);
+                OnCurrentFramePresented($"FramePresented(current:{e.RequestId})", isFirstFramePresented: false, outputWidth: e.OutputWidth, outputHeight: e.OutputHeight);
             };
             _host.FirstFramePresented += (_, _) =>
             {
@@ -170,18 +177,27 @@ namespace NeeView
             _viewbox = viewbox;
             _preferHdrPresentation = preferHdrPresentation;
             _ultraHdrPayloadKey = ultraHdrPayloadKey;
+            var keepPreviousFallback = IsHdrFrameHoldMode() && _hasPresentedFrameAtLeastOnce;
+            var useUniformFallbackStretch = _preferHdrPresentation;
+            // Always refresh fallback to the current source to avoid stale previous-image hold
+            // when rapid switching stops on a different page.
             UpdateFallback(bitmapSource, viewbox);
+            SetFallbackStretch(useUniformFallbackStretch ? Stretch.Uniform : Stretch.Fill);
             CancelFallbackHide();
             _currentFramePresentedCount = 0;
             _postFirstFramePresentedCount = 0;
             _hasFirstFramePresentedForCurrentRequest = false;
+            _lastPresentedOutputWidth = 0;
+            _lastPresentedOutputHeight = 0;
+            _stablePresentedOutputCount = 0;
             _isReadyForDisplayRaised = false;
 
-            if (IsHdrFrameHoldMode() && _hasPresentedFrameAtLeastOnce)
+            if (keepPreviousFallback)
             {
-                // Keep the previous swap-chain frame visible until the next frame is actually presented.
-                SetVisualState(Visibility.Collapsed, Visibility.Visible, "UpdateImage(HDR-overlay-hold)");
-                UpdateDebugOverlay("UpdateImage(HDR-overlay-hold)");
+                // Keep fallback visible until the next frame is actually ready.
+                // Showing the stale swapchain host while layout is changing can cause temporary aspect distortion.
+                SetVisualState(Visibility.Visible, Visibility.Hidden, "UpdateImage(HDR-overlay-hold-fallback)");
+                UpdateDebugOverlay("UpdateImage(HDR-overlay-hold-fallback)");
             }
             else
             {
@@ -202,6 +218,16 @@ namespace NeeView
 
             var fallbackImage = CreateFallbackImageSource(bitmapSource);
             _fallbackRectangle.Fill = BrushImageContentTools.CreateImageBrush(fallbackImage, viewbox, Stretch.Fill);
+        }
+
+        private void SetFallbackStretch(Stretch stretch)
+        {
+            if (_fallbackRectangle?.Fill is not ImageBrush imageBrush)
+            {
+                return;
+            }
+
+            imageBrush.Stretch = stretch;
         }
 
         private void ScheduleFallbackHide()
@@ -247,13 +273,13 @@ namespace NeeView
                 return;
             }
 
-            if (_fallbackRectangle is not null)
-            {
-                _fallbackRectangle.Visibility = Visibility.Collapsed;
-            }
             if (_host is not null)
             {
                 _host.Visibility = Visibility.Visible;
+            }
+            if (_fallbackRectangle is not null)
+            {
+                _fallbackRectangle.Visibility = Visibility.Collapsed;
             }
             LogVisualStateTransition("RevealHostAndHideFallback");
             UpdateDebugOverlay("RevealHostAndHideFallback");
@@ -263,10 +289,10 @@ namespace NeeView
 
         private void OnCurrentFramePresented(string stage)
         {
-            OnCurrentFramePresented(stage, isFirstFramePresented: false);
+            OnCurrentFramePresented(stage, isFirstFramePresented: false, outputWidth: 0, outputHeight: 0);
         }
 
-        private void OnCurrentFramePresented(string stage, bool isFirstFramePresented)
+        private void OnCurrentFramePresented(string stage, bool isFirstFramePresented, int outputWidth = 0, int outputHeight = 0)
         {
             if (IsHdrFrameHoldMode())
             {
@@ -287,6 +313,20 @@ namespace NeeView
                     _postFirstFramePresentedCount++;
                 }
 
+                if (outputWidth > 0 && outputHeight > 0)
+                {
+                    if (_lastPresentedOutputWidth == outputWidth && _lastPresentedOutputHeight == outputHeight)
+                    {
+                        _stablePresentedOutputCount++;
+                    }
+                    else
+                    {
+                        _lastPresentedOutputWidth = outputWidth;
+                        _lastPresentedOutputHeight = outputHeight;
+                        _stablePresentedOutputCount = 1;
+                    }
+                }
+
                 UpdateDebugOverlay($"{stage}[HDR-hold:{_currentFramePresentedCount}/post:{_postFirstFramePresentedCount}]");
 
                 if (!_hasFirstFramePresentedForCurrentRequest)
@@ -299,16 +339,22 @@ namespace NeeView
                     return;
                 }
 
-                if (_fallbackRectangle is not null)
+                if (_stablePresentedOutputCount < RequiredStablePresentedOutputFrames)
                 {
-                    _fallbackRectangle.Visibility = Visibility.Collapsed;
+                    Trace.WriteLine($"HDRDBG: Keep fallback until output stabilizes. req={_pendingRequestId}, stable={_stablePresentedOutputCount}/{RequiredStablePresentedOutputFrames}, output={_lastPresentedOutputWidth}x{_lastPresentedOutputHeight}");
+                    return;
                 }
+
                 if (_host is not null)
                 {
                     _host.Visibility = Visibility.Visible;
                 }
-                LogVisualStateTransition("HDR-hold ready");
-                Trace.WriteLine($"HDRDBG: Reveal host in HDR-hold. req={_pendingRequestId}, presented={_currentFramePresentedCount}, postFirst={_postFirstFramePresentedCount}");
+                if (_fallbackRectangle is not null)
+                {
+                    _fallbackRectangle.Visibility = Visibility.Collapsed;
+                }
+                LogVisualStateTransition("HDR-hold ready-host-only");
+                Trace.WriteLine($"HDRDBG: Reveal host in HDR-hold without fallback overlap. req={_pendingRequestId}, presented={_currentFramePresentedCount}, postFirst={_postFirstFramePresentedCount}");
 
                 if (!_isReadyForDisplayRaised)
                 {

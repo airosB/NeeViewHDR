@@ -27,12 +27,15 @@ namespace NeeView
         private const int HdrCommitMinPostFirstFrames = 1;
         private const int HdrCommitMaxWaitRenderFrames = 10;
         private const int HdrCommitWatchdogRenderFrames = 48;
-        private const int HdrCommitWatchdogGraceRenderFrames = 18;
         private static readonly bool IsHdrFrontOverlayGreenEnabled = ForceHdrFrontOverlayGreenForDebug || IsHdrFrontOverlayGreenRequested();
+        private long _latestHdrTransitionGeneration;
+        private long _visibleHdrTransitionGeneration;
+        private readonly int _strategyId;
 
         public ImageViewContentStrategy(ViewContent viewContent)
         {
             _viewContent = viewContent;
+            _strategyId = RuntimeHelpers.GetHashCode(this);
         }
 
 
@@ -104,8 +107,9 @@ namespace NeeView
             {
                 var inputBitmap = viewData.ImageSource as BitmapSource;
                 var payloadKey = CreateUltraHdrPayloadKey(inputBitmap);
-                var useTrueHdrSwapChain = ShouldUseTrueHdrSwapChain(viewData.ImageSource, payloadKey);
-                useTrueHdrSwapChain = useTrueHdrSwapChain || ShouldContinueHdrSwapChain(_imageControl, viewData.ImageSource);
+                var useTrueHdrSwapChain = ShouldUseTrueHdrSwapChain(viewData.ImageSource, payloadKey, out var hdrEligibilityReason);
+                Trace.WriteLine($"HDRDBG: Swapchain eligibility reason={hdrEligibilityReason}, payloadKeyNull={string.IsNullOrEmpty(payloadKey)}, currentControl={_imageControl?.GetType().Name ?? "null"}");
+                useTrueHdrSwapChain = useTrueHdrSwapChain || ShouldContinueHdrSwapChain(_imageControl, viewData.ImageSource, useTrueHdrSwapChain);
                 var presentationImageSource = GetSafePresentationImageSource(viewData.ImageSource, useTrueHdrSwapChain);
                 var viewbox = _viewContent.Element.ViewSizeCalculator.GetViewBox();
                 var presentBitmap = presentationImageSource as BitmapSource;
@@ -170,56 +174,40 @@ namespace NeeView
 
         private FrameworkElement CreateHdrTransitionOverlay(ImageContentControl previousControl, HdrSwapChainImageContentControl nextControl)
         {
-            var useFrontPreviousOverlay = previousControl is not HdrSwapChainImageContentControl;
+            var generationId = unchecked(++_latestHdrTransitionGeneration);
+
             FrameworkElement? previousOverlay = null;
-            if (useFrontPreviousOverlay)
-            {
-                previousOverlay = CreateOverlayElement(previousControl.ImageSource, isFrontOverlay: true);
-            }
-            var nextBackplate = CreateOverlayControl(nextControl.ImageSource);
+            FrameworkElement? nextBackplate = null;
+            var backplateSourceText = "disabled";
 
             _hdrTransitionOverlayRoot = new Grid();
-            _hdrTransitionOverlayRoot.Children.Add(nextBackplate);
-            _hdrTransitionOverlayRoot.Children.Add(nextControl);
-            Panel.SetZIndex(nextBackplate, 0);
-            Panel.SetZIndex(nextControl, 1);
-            if (previousOverlay is not null)
+            if (nextBackplate is not null)
             {
-                _hdrTransitionOverlayRoot.Children.Add(previousOverlay);
-                Panel.SetZIndex(previousOverlay, 2);
+                _hdrTransitionOverlayRoot.Children.Add(nextBackplate);
             }
-            nextBackplate.Visibility = Visibility.Visible;
-            nextBackplate.Opacity = 1.0;
+            _hdrTransitionOverlayRoot.Children.Add(nextControl);
+            if (nextBackplate is not null)
+            {
+                Panel.SetZIndex(nextBackplate, 0);
+                nextBackplate.Visibility = Visibility.Visible;
+                nextBackplate.Opacity = 1.0;
+            }
+            Panel.SetZIndex(nextControl, 1);
             nextControl.Visibility = Visibility.Visible;
             nextControl.Opacity = 1.0;
-            if (previousOverlay is not null)
-            {
-                previousOverlay.Visibility = Visibility.Visible;
-                previousOverlay.Opacity = 1.0;
-                Trace.WriteLine($"HDRDBG: HDR transition layers prepared prev={RuntimeHelpers.GetHashCode(previousOverlay)} nextBackplate={RuntimeHelpers.GetHashCode(nextBackplate)} next={RuntimeHelpers.GetHashCode(nextControl)}");
-            }
-            else
-            {
-                Trace.WriteLine($"HDRDBG: HDR transition layers prepared prev=disabled nextBackplate={RuntimeHelpers.GetHashCode(nextBackplate)} next={RuntimeHelpers.GetHashCode(nextControl)}");
-            }
+            Trace.WriteLine($"HDRDBG: HDR transition layers prepared prev=disabled nextBackplate={RuntimeHelpers.GetHashCode(nextBackplate)}(source={backplateSourceText}) next={RuntimeHelpers.GetHashCode(nextControl)}");
+
+            Trace.WriteLine($"HDRGEN: sid={_strategyId}, requested generation={generationId}, latest={_latestHdrTransitionGeneration}, visible={_visibleHdrTransitionGeneration}, next={RuntimeHelpers.GetHashCode(nextControl)}");
 
             var isCommitted = false;
-            var isWatchdogPending = false;
-            void CommitTransition(string reason)
+
+            bool IsLatestGeneration()
             {
-                if (isCommitted)
-                {
-                    return;
-                }
+                return generationId == _latestHdrTransitionGeneration;
+            }
 
-                isCommitted = true;
-                if (previousOverlay is not null)
-                {
-                    previousOverlay.Opacity = 0.0;
-                    previousOverlay.Visibility = Visibility.Collapsed;
-                }
-
-                Trace.WriteLine($"HDRDBG: HDR transition committed reason={reason}, next={RuntimeHelpers.GetHashCode(nextControl)}, postFirst={nextControl.PostFirstFramePresentedCount}");
+            void ReleaseTransitionResources()
+            {
                 AppDispatcher.BeginInvoke(() =>
                 {
                     if (_hdrTransitionOverlayRoot is not null)
@@ -228,25 +216,80 @@ namespace NeeView
                         {
                             _hdrTransitionOverlayRoot.Children.Remove(previousOverlay);
                         }
-                        _hdrTransitionOverlayRoot.Children.Remove(nextBackplate);
+                        if (nextBackplate is not null)
+                        {
+                            _hdrTransitionOverlayRoot.Children.Remove(nextBackplate);
+                        }
                     }
 
                     if (previousOverlay is IDisposable disposableOverlay)
                     {
                         disposableOverlay.Dispose();
                     }
-                    nextBackplate.Dispose();
+                    if (nextBackplate is IDisposable disposableBackplate)
+                    {
+                        disposableBackplate.Dispose();
+                    }
                     previousControl.Dispose();
                 });
+            }
+
+            void CommitTransition(string reason)
+            {
+                if (isCommitted)
+                {
+                    return;
+                }
+
+                if (!IsLatestGeneration())
+                {
+                    Trace.WriteLine($"HDRGEN: sid={_strategyId}, stale commit ignored generation={generationId}, latest={_latestHdrTransitionGeneration}, reason={reason}");
+                    return;
+                }
+
+                isCommitted = true;
+                var containerState = GetContainerState(nextControl);
+                var isContainerActive = containerState.IsSelected && containerState.IsVisible;
+
+                if (!isContainerActive)
+                {
+                    Trace.WriteLine($"HDRGEN: sid={_strategyId}, inactive-commit-suppressed generation={generationId}, latest={_latestHdrTransitionGeneration}, visible={_visibleHdrTransitionGeneration}, reason={reason}, container={containerState.StateText}");
+                    ReleaseTransitionResources();
+                    return;
+                }
+
+                _visibleHdrTransitionGeneration = generationId;
+                if (previousOverlay is not null)
+                {
+                    previousOverlay.Opacity = 0.0;
+                    previousOverlay.Visibility = Visibility.Collapsed;
+                }
+
+                Trace.WriteLine($"HDRDBG: HDR transition committed reason={reason}, next={RuntimeHelpers.GetHashCode(nextControl)}, postFirst={nextControl.PostFirstFramePresentedCount}, generation={generationId}, latest={_latestHdrTransitionGeneration}, visible={_visibleHdrTransitionGeneration}, sid={_strategyId}, container={containerState.StateText}");
+                Trace.WriteLine($"HDRGEN: sid={_strategyId}, committed generation={generationId}, latest={_latestHdrTransitionGeneration}, visible={_visibleHdrTransitionGeneration}, selected={containerState.IsSelected}, activityVisible={containerState.IsVisible}");
+                ReleaseTransitionResources();
             }
 
             EventHandler? readyHandler = null;
             readyHandler = (_, _) =>
             {
                 nextControl.ReadyForDisplay -= readyHandler;
-                Trace.WriteLine($"HDRDBG: HDR transition ready. delayFrames={HdrCommitDelayRenderFrames}, postFirst={nextControl.PostFirstFramePresentedCount}, next={RuntimeHelpers.GetHashCode(nextControl)}");
+                if (!IsLatestGeneration())
+                {
+                    Trace.WriteLine($"HDRGEN: sid={_strategyId}, invalidated-late-ready generation={generationId}, latest={_latestHdrTransitionGeneration}, visible={_visibleHdrTransitionGeneration}, next={RuntimeHelpers.GetHashCode(nextControl)}");
+                    return;
+                }
+
+                Trace.WriteLine($"HDRGEN: sid={_strategyId}, ready generation={generationId}, latest={_latestHdrTransitionGeneration}, visible={_visibleHdrTransitionGeneration}, next={RuntimeHelpers.GetHashCode(nextControl)}");
+                Trace.WriteLine($"HDRDBG: HDR transition ready. delayFrames={HdrCommitDelayRenderFrames}, postFirst={nextControl.PostFirstFramePresentedCount}, next={RuntimeHelpers.GetHashCode(nextControl)}, generation={generationId}");
                 RunAfterRenderFrames(HdrCommitDelayRenderFrames, () =>
                 {
+                    if (!IsLatestGeneration())
+                    {
+                        Trace.WriteLine($"HDRGEN: sid={_strategyId}, invalidated-before-stability generation={generationId}, latest={_latestHdrTransitionGeneration}, visible={_visibleHdrTransitionGeneration}, next={RuntimeHelpers.GetHashCode(nextControl)}");
+                        return;
+                    }
+
                     RunWhenHdrPresentationStable(nextControl, () =>
                     {
                         CommitTransition("ready");
@@ -263,54 +306,22 @@ namespace NeeView
                 }
 
                 var containerState = GetContainerState(nextControl);
-                var nextSelectedActive = containerState.IsSelected && containerState.IsVisible;
                 var postFirst = nextControl.PostFirstFramePresentedCount;
 
-                if (!nextSelectedActive)
+                if (!IsLatestGeneration())
                 {
                     nextControl.ReadyForDisplay -= readyHandler;
-                    Trace.WriteLine($"HDRDBG: HDR transition watchdog fired (inactive). force commit. next={RuntimeHelpers.GetHashCode(nextControl)}, postFirst={postFirst}, container={containerState.StateText}");
-                    CommitTransition("watchdog-inactive");
+                    Trace.WriteLine($"HDRGEN: sid={_strategyId}, invalidated-watchdog generation={generationId}, latest={_latestHdrTransitionGeneration}, visible={_visibleHdrTransitionGeneration}, next={RuntimeHelpers.GetHashCode(nextControl)}, postFirst={postFirst}");
+                    ReleaseTransitionResources();
                     return;
                 }
 
-                if (postFirst > 0)
-                {
-                    nextControl.ReadyForDisplay -= readyHandler;
-                    Trace.WriteLine($"HDRDBG: HDR transition watchdog fired (postFirst>0). force commit. next={RuntimeHelpers.GetHashCode(nextControl)}, postFirst={postFirst}, container={containerState.StateText}");
-                    CommitTransition("watchdog");
-                    return;
-                }
+                Trace.WriteLine($"HDRDBG: HDR transition watchdog observed timeout. forcedCommit=false, next={RuntimeHelpers.GetHashCode(nextControl)}, postFirst={postFirst}, container={containerState.StateText}, generation={generationId}, latest={_latestHdrTransitionGeneration}, visible={_visibleHdrTransitionGeneration}, sid={_strategyId}");
+                Trace.WriteLine($"HDRGEN: sid={_strategyId}, watchdog-timeout generation={generationId}, latest={_latestHdrTransitionGeneration}, visible={_visibleHdrTransitionGeneration}, forcedCommit=false");
 
-                if (isWatchdogPending)
-                {
-                    return;
-                }
-
-                isWatchdogPending = true;
-                Trace.WriteLine($"HDRDBG: HDR transition watchdog fired (selected,postFirst=0). grace wait {HdrCommitWatchdogGraceRenderFrames} frames. next={RuntimeHelpers.GetHashCode(nextControl)}, container={containerState.StateText}");
-
-                RunAfterRenderFrames(HdrCommitWatchdogGraceRenderFrames, () =>
-                {
-                    if (isCommitted)
-                    {
-                        return;
-                    }
-
-                    var graceState = GetContainerState(nextControl);
-                    var gracePostFirst = nextControl.PostFirstFramePresentedCount;
-
-                    if (gracePostFirst > 0)
-                    {
-                        Trace.WriteLine($"HDRDBG: HDR transition watchdog grace recovered. force commit. next={RuntimeHelpers.GetHashCode(nextControl)}, postFirst={gracePostFirst}, container={graceState.StateText}");
-                        CommitTransition("watchdog-grace-recovered");
-                        return;
-                    }
-
-                    nextControl.ReadyForDisplay -= readyHandler;
-                    Trace.WriteLine($"HDRDBG: HDR transition watchdog grace expired. force commit. next={RuntimeHelpers.GetHashCode(nextControl)}, postFirst={gracePostFirst}, container={graceState.StateText}");
-                    CommitTransition("watchdog-grace-timeout");
-                });
+                // watchdog is telemetry-only for visibility decisions.
+                // Do not force commit; just release stale transition resources.
+                ReleaseTransitionResources();
             });
 
             return _hdrTransitionOverlayRoot;
@@ -344,7 +355,7 @@ namespace NeeView
                 return crop;
             }
 
-            var brush = new BrushImageContentControl(_viewContent.Element, source, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
+            ImageContentControl brush = new BrushImageContentControl(_viewContent.Element, source, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
             brush.ScalingMode = ScalingMode;
             return brush;
         }
@@ -396,6 +407,39 @@ namespace NeeView
             }
         }
 
+        private static ImageSource? CreateOverlayVisualSnapshot(FrameworkElement element)
+        {
+            try
+            {
+                var width = Math.Max(element.ActualWidth, element.RenderSize.Width);
+                var height = Math.Max(element.ActualHeight, element.RenderSize.Height);
+                if (width <= 0 || height <= 0)
+                {
+                    var desired = element.DesiredSize;
+                    width = Math.Max(width, desired.Width);
+                    height = Math.Max(height, desired.Height);
+                }
+
+                var pixelWidth = (int)Math.Ceiling(width);
+                var pixelHeight = (int)Math.Ceiling(height);
+                if (pixelWidth <= 0 || pixelHeight <= 0)
+                {
+                    Trace.WriteLine("HDRDBG: CreateOverlayVisualSnapshot skipped. size unresolved.");
+                    return null;
+                }
+
+                var renderTarget = new RenderTargetBitmap(pixelWidth, pixelHeight, 96.0, 96.0, PixelFormats.Pbgra32);
+                renderTarget.Render(element);
+                renderTarget.Freeze();
+                return renderTarget;
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"HDRDBG: CreateOverlayVisualSnapshot fallback. {ex.Message}");
+                return null;
+            }
+        }
+
         private static (bool IsSelected, bool IsVisible, string StateText) GetContainerState(FrameworkElement element)
         {
             DependencyObject? current = element;
@@ -425,32 +469,43 @@ namespace NeeView
             return HdrSwapChainHost.CreateUltraHdrPayloadKey(_viewContent.ArchiveEntry.EntryFullName, bitmapSource.PixelWidth, bitmapSource.PixelHeight);
         }
 
-        private static bool ShouldUseTrueHdrSwapChain(ImageSource imageSource, string? payloadKey)
+        private static bool ShouldUseTrueHdrSwapChain(ImageSource imageSource, string? payloadKey, out string reason)
         {
             if (imageSource is not BitmapSource bitmapSource)
             {
+                reason = "not-bitmap";
                 return false;
             }
 
             if (!Config.Current.Image.Standard.IsHdrDisplayEnabled)
             {
+                reason = "hdr-toggle-disabled";
                 return false;
             }
 
             if (!TrueHdrPresentationProbe.Capability.IsReadyForSwapChainPath)
             {
+                reason = "swapchain-capability-not-ready";
                 return false;
             }
 
             if (bitmapSource.Format == PixelFormats.Rgba128Float)
             {
+                reason = "scRGB-float";
                 return true;
             }
 
-            return HdrSwapChainHost.HasUltraHdrPayload(bitmapSource, payloadKey);
+            if (HdrSwapChainHost.HasUltraHdrPayload(bitmapSource, payloadKey))
+            {
+                reason = "ultrahdr-payload";
+                return true;
+            }
+
+            reason = $"payload-missing(format={bitmapSource.Format})";
+            return false;
         }
 
-        private static bool ShouldContinueHdrSwapChain(ImageContentControl? currentControl, ImageSource imageSource)
+        private static bool ShouldContinueHdrSwapChain(ImageContentControl? currentControl, ImageSource imageSource, bool isHdrPresentationSource)
         {
             if (currentControl is not HdrSwapChainImageContentControl)
             {
@@ -472,8 +527,12 @@ namespace NeeView
                 return false;
             }
 
-            // Keep the swapchain path even before UltraHDR payload is ready,
-            // so the next image base can appear immediately and later upgrade.
+            if (!isHdrPresentationSource)
+            {
+                Trace.WriteLine($"HDRDBG: Suppress swapchain continuation for non-ready HDR source. imageType={imageSource.GetType().Name}");
+                return false;
+            }
+
             return true;
         }
 

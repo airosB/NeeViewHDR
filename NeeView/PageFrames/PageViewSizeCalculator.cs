@@ -132,6 +132,10 @@ namespace NeeView.PageFrames
             // NOTE: ポリゴンの歪み補正
             crop.Offset(new Vector(-0.00001, -0.00001));
 
+            Trace.WriteLine(
+                $"PFDBG: ViewBox pagePart={_pagePart}, direction={_direction}, partRate={_partRate:F4}, trimEnabled={_imageTrim.IsEnabled}, " +
+                $"crop=({crop.X:F5},{crop.Y:F5},{crop.Width:F5},{crop.Height:F5})");
+
             return crop;
         }
 

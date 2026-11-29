@@ -1,6 +1,7 @@
 ﻿using NeeView.ComponentModel;
 using NeeView.PageFrames;
 using System;
+using System.Diagnostics;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -116,6 +117,12 @@ namespace NeeView.PageFrames
                     element.Y = referenceElement.Y + referenceElement.Height + _context.FrameMargin;
                     break;
             }
+
+            Trace.WriteLine(
+                $"PFDBG: Layout range={element.FrameRange}, ref={referenceElement.FrameRange}, direction={direction}, layoutDirection={layoutDirection}, " +
+                $"elementRect=({element.X:F2},{element.Y:F2},{element.Width:F2},{element.Height:F2}), " +
+                $"refRect=({referenceElement.X:F2},{referenceElement.Y:F2},{referenceElement.Width:F2},{referenceElement.Height:F2}), " +
+                $"pageChangeType={_context.PageChangeType}, frameOrientation={_context.FrameOrientation}");
 
             if (!element.IsLayouted)
             {

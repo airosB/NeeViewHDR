@@ -23,14 +23,18 @@ namespace NeeView
 {
     internal sealed class HdrFramePresentedEventArgs : EventArgs
     {
-        public HdrFramePresentedEventArgs(BitmapSource bitmap, long requestId)
+        public HdrFramePresentedEventArgs(BitmapSource bitmap, long requestId, int outputWidth, int outputHeight)
         {
             Bitmap = bitmap;
             RequestId = requestId;
+            OutputWidth = outputWidth;
+            OutputHeight = outputHeight;
         }
 
         public BitmapSource Bitmap { get; }
         public long RequestId { get; }
+        public int OutputWidth { get; }
+        public int OutputHeight { get; }
     }
 
     /// <summary>
@@ -99,6 +103,11 @@ namespace NeeView
         private int _deferredPresentRetryCount;
         private DispatcherTimer? _deferredPresentTimer;
         private string _deferredPresentReason = "unknown";
+        private (int SourceWidth, int SourceHeight, int OutputWidth, int OutputHeight)? _lastLoggedAspectTuple;
+        private float _lastRenderedViewportWidth;
+        private float _lastRenderedViewportHeight;
+
+        private const double AspectMismatchWarnThreshold = 0.015;
 
         private const int MaxDeferredPresentRetries = 24;
         private static readonly TimeSpan DeferredPresentRetryInterval = TimeSpan.FromMilliseconds(16.0);
@@ -434,17 +443,20 @@ namespace NeeView
                         _context.CopyResource(backBuffer, _sourceTexture);
                     }
 
+                    _lastRenderedViewportWidth = outputWidth;
+                    _lastRenderedViewportHeight = outputHeight;
                     renderPath = "copy-fallback";
                 }
 
                 LogRenderPathTransition(renderPath, outputWidth, outputHeight, sourceRect);
+                LogAspectDiagnostics(bitmap, sourceRect, outputWidth, outputHeight);
 
                 _swapChain.Present(1, PresentFlags.None);
                 _deferredPresentRetryCount = 0;
                 _isDeferredPresentQueued = false;
                 _deferredPresentTimer?.Stop();
                 Trace.WriteLine($"HDR: PresentCurrentBitmap done request={_currentRequestId}, elapsed={watch.ElapsedMilliseconds}ms, uploadMode={_lastUploadMode}, cache={_lastUploadCacheInfo}");
-                FramePresented?.Invoke(this, new HdrFramePresentedEventArgs(bitmap, _currentRequestId));
+                FramePresented?.Invoke(this, new HdrFramePresentedEventArgs(bitmap, _currentRequestId, outputWidth, outputHeight));
                 if (!_hasPresentedFrame)
                 {
                     var isReadyToShow = IsReadyToShowFirstFrame();
@@ -574,6 +586,72 @@ namespace NeeView
                 $"preferHdr={_preferHdrPresentation}, colorSpace={_lastColorSpaceApplyResult}, shader={_isShaderPipelineAvailable}");
         }
 
+        private void LogAspectDiagnostics(BitmapSource bitmap, Int32Rect? sourceRect, int outputWidth, int outputHeight)
+        {
+            var sourceWidth = sourceRect?.Width ?? bitmap.PixelWidth;
+            var sourceHeight = sourceRect?.Height ?? bitmap.PixelHeight;
+
+            var sourceAspect = GetAspect(sourceWidth, sourceHeight);
+            var outputAspect = GetAspect(outputWidth, outputHeight);
+            var renderedViewportAspect = GetAspect((int)Math.Round(_lastRenderedViewportWidth), (int)Math.Round(_lastRenderedViewportHeight));
+
+            var viewportWidth = 0;
+            var viewportHeight = 0;
+            if (_source?.CompositionTarget is not null && ActualWidth > 0.0 && ActualHeight > 0.0)
+            {
+                var transform = _source.CompositionTarget.TransformToDevice;
+                var viewport = transform.Transform(new System.Windows.Point(ActualWidth, ActualHeight));
+                viewportWidth = Math.Max(1, (int)Math.Ceiling(viewport.X));
+                viewportHeight = Math.Max(1, (int)Math.Ceiling(viewport.Y));
+            }
+
+            var viewportAspect = GetAspect(viewportWidth, viewportHeight);
+            var sourceOutputRatioError = GetRelativeAspectError(sourceAspect, outputAspect);
+            var sourceRenderedRatioError = GetRelativeAspectError(sourceAspect, renderedViewportAspect > 0.0 ? renderedViewportAspect : outputAspect);
+            var outputViewportRatioError = GetRelativeAspectError(outputAspect, viewportAspect);
+
+            var currentTuple = (sourceWidth, sourceHeight, outputWidth, outputHeight);
+            var isTupleChanged = _lastLoggedAspectTuple != currentTuple;
+            var isMismatch = sourceRenderedRatioError >= AspectMismatchWarnThreshold;
+            if (isTupleChanged || isMismatch)
+            {
+                _lastLoggedAspectTuple = currentTuple;
+                Trace.WriteLine(
+                    $"HDRCHK: host={RuntimeHelpers.GetHashCode(this)}, request={_currentRequestId}, src={sourceWidth}x{sourceHeight}, " +
+                    $"output={outputWidth}x{outputHeight}, viewport={(viewportWidth > 0 && viewportHeight > 0 ? $"{viewportWidth}x{viewportHeight}" : "unknown")}, " +
+                    $"renderViewport={_lastRenderedViewportWidth:F2}x{_lastRenderedViewportHeight:F2}, " +
+                    $"srcAspect={sourceAspect:F6}, outAspect={outputAspect:F6}, renderAspect={renderedViewportAspect:F6}, viewportAspect={viewportAspect:F6}, " +
+                    $"srcOutErr={sourceOutputRatioError:F4}, srcRenderErr={sourceRenderedRatioError:F4}, outViewportErr={outputViewportRatioError:F4}, sourceRect={(sourceRect?.ToString() ?? "null")}, preferHdr={_preferHdrPresentation}");
+            }
+
+            if (isMismatch)
+            {
+                Trace.WriteLine(
+                    $"HDRCHK: aspect-mismatch-warning host={RuntimeHelpers.GetHashCode(this)}, request={_currentRequestId}, " +
+                    $"src={sourceWidth}x{sourceHeight}, output={outputWidth}x{outputHeight}, renderViewport={_lastRenderedViewportWidth:F2}x{_lastRenderedViewportHeight:F2}, ratioErr={sourceRenderedRatioError:F4}, threshold={AspectMismatchWarnThreshold:F4}");
+            }
+        }
+
+        private static double GetAspect(int width, int height)
+        {
+            if (width <= 0 || height <= 0)
+            {
+                return 0.0;
+            }
+
+            return width / (double)height;
+        }
+
+        private static double GetRelativeAspectError(double expectedAspect, double actualAspect)
+        {
+            if (expectedAspect <= 0.0 || actualAspect <= 0.0)
+            {
+                return 0.0;
+            }
+
+            return Math.Abs(expectedAspect - actualAspect) / expectedAspect;
+        }
+
         private bool IsReadyToShowFirstFrame()
         {
             if (!_preferHdrPresentation)
@@ -612,7 +690,42 @@ namespace NeeView
                 using var rtv = _device.CreateRenderTargetView(backBuffer, null);
 
                 _context.OMSetRenderTargets(rtv, null);
-                _context.RSSetViewports(new[] { new Viewport(0, 0, presentWidth, presentHeight, 0.0f, 1.0f) });
+
+                var sampledWidth = sourceRect?.Width ?? sourceWidth;
+                var sampledHeight = sourceRect?.Height ?? sourceHeight;
+                var viewportX = 0.0f;
+                var viewportY = 0.0f;
+                var viewportWidth = (float)presentWidth;
+                var viewportHeight = (float)presentHeight;
+
+                if (sampledWidth > 0 && sampledHeight > 0 && presentWidth > 0 && presentHeight > 0)
+                {
+                    var sampledAspect = sampledWidth / (double)sampledHeight;
+                    var outputAspect = presentWidth / (double)presentHeight;
+
+                    if (Math.Abs(sampledAspect - outputAspect) > 0.0001)
+                    {
+                        if (sampledAspect > outputAspect)
+                        {
+                            viewportHeight = (float)(presentWidth / sampledAspect);
+                            viewportY = (presentHeight - viewportHeight) * 0.5f;
+                        }
+                        else
+                        {
+                            viewportWidth = (float)(presentHeight * sampledAspect);
+                            viewportX = (presentWidth - viewportWidth) * 0.5f;
+                        }
+
+                        Trace.WriteLine(
+                            $"HDRCHK: fit-viewport request={_currentRequestId}, sampled={sampledWidth}x{sampledHeight}, output={presentWidth}x{presentHeight}, " +
+                            $"viewport={viewportWidth:F2}x{viewportHeight:F2}@({viewportX:F2},{viewportY:F2})");
+                    }
+                }
+
+                _context.ClearRenderTargetView(rtv, new Color4(0f, 0f, 0f, 0f));
+                _context.RSSetViewports(new[] { new Viewport(viewportX, viewportY, viewportWidth, viewportHeight, 0.0f, 1.0f) });
+                _lastRenderedViewportWidth = viewportWidth;
+                _lastRenderedViewportHeight = viewportHeight;
                 _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
 
                 _context.VSSetShader(_vertexShader);
@@ -1131,7 +1244,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 var desc = _swapChain.Description1;
                 if (desc.Format == desiredFormat)
                 {
-                    if (_isShaderPipelineAvailable && desc.Width >= (uint)width && desc.Height >= (uint)height)
+                    if (desc.Width == (uint)width && desc.Height == (uint)height)
                     {
                         if (_swapChainHdrPreference != _preferHdrPresentation)
                         {
@@ -1150,17 +1263,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                             _lastColorSpaceApplyResult = retryResult;
                             _swapChainHdrPreference = _preferHdrPresentation;
                         }
-                        else
-                        {
-                            Trace.WriteLine($"HDRDBG: Reuse swapchain (no-shrink) format={desc.Format}, current={desc.Width}x{desc.Height}, requested={width}x{height}");
-                        }
 
-                        return;
-                    }
-
-                    if (desc.Width == (uint)width && desc.Height == (uint)height)
-                    {
-                        Trace.WriteLine($"HDRDBG: Reuse swapchain format={desc.Format}, size={desc.Width}x{desc.Height}");
                         return;
                     }
                 }

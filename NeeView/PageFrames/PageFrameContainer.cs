@@ -61,6 +61,7 @@ namespace NeeView.PageFrames
         private IPageFrameContent? _deferredDisposeContent;
         private DispatcherTimer? _transitionSwapTimer;
         private DoubleAnimation? _fadeAnime;
+        private bool _isRenderUpdateFramePending;
 
         private static readonly TimeSpan TransitionSwapDelay = TimeSpan.FromMilliseconds(120);
 
@@ -383,6 +384,7 @@ namespace NeeView.PageFrames
                 _transitionContentControl.Visibility = Visibility.Collapsed;
                 _transitionContentControl.Content = null;
                 _transitionContentControl.Opacity = 1.0;
+                RequestRenderUpdateFrame("attach-initial");
             }
             else if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
             {
@@ -394,12 +396,14 @@ namespace NeeView.PageFrames
                 _transitionContentControl.Content = null;
                 _transitionContentControl.Opacity = 1.0;
                 Trace.WriteLine("HDRDBG: AttachContent bypass transition socket in HDR mode.");
+                RequestRenderUpdateFrame("attach-hdr-bypass");
             }
             else
             {
                 _transitionContentControl.Content = _content.Content;
                 _transitionContentControl.Opacity = 0.0;
                 _transitionContentControl.Visibility = Visibility.Visible;
+                RequestRenderUpdateFrame("attach-transition-socket");
             }
 
 #if DEBUG
@@ -439,12 +443,27 @@ namespace NeeView.PageFrames
 
         private void Content_TransformChanged(object? sender, TransformChangedEventArgs e)
         {
+            Trace.WriteLine(
+                $"PFDBG: TransformChanged range={FrameRange}, category={e.Category}, action={e.Action}, " +
+                $"scale={Transform.Scale:F4}, point=({Transform.Point.X:F2},{Transform.Point.Y:F2}), " +
+                $"viewPoint=({ViewPoint.X:F2},{ViewPoint.Y:F2}), stable={IsStable}, selected={Activity.IsSelected}, visible={Activity.IsVisible}");
             UpdateFrame();
             TransformChanged?.Invoke(this, e);
         }
 
         private void Content_ViewContentChanged(object? sender, FrameViewContentChangedEventArgs e)
         {
+            Trace.WriteLine($"PFDBG: ViewContentChanged range={FrameRange}, action={e.Action}, state={e.State}, hasInner={(e.InnerArgs is not null)}");
+
+            if (e.Action is ViewContentChangedAction.Size
+                or ViewContentChangedAction.ContentLoading
+                or ViewContentChangedAction.ContentLoaded
+                or ViewContentChangedAction.ContentFailed)
+            {
+                UpdateFrame();
+                Trace.WriteLine($"PFDBG: ViewContentChanged force UpdateFrame range={FrameRange}, action={e.Action}, rect=({X:F2},{Y:F2},{Width:F2},{Height:F2})");
+            }
+
             if (e.Action is ViewContentChangedAction.ContentLoaded or ViewContentChangedAction.ContentFailed)
             {
                 EndContentTransition();
@@ -491,9 +510,31 @@ namespace NeeView.PageFrames
                 _transitionContentControl.Visibility = Visibility.Collapsed;
                 _transitionContentControl.Content = null;
                 _transitionContentControl.Opacity = 1.0;
+                RequestRenderUpdateFrame("complete-transition");
             }
 
             DisposeDeferredContent();
+        }
+
+        private void RequestRenderUpdateFrame(string reason)
+        {
+            if (_isRenderUpdateFramePending || _disposedValue)
+            {
+                return;
+            }
+
+            _isRenderUpdateFramePending = true;
+            AppDispatcher.UIDispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
+            {
+                _isRenderUpdateFramePending = false;
+                if (_disposedValue)
+                {
+                    return;
+                }
+
+                UpdateFrame();
+                Trace.WriteLine($"PFDBG: Deferred UpdateFrame reason={reason}, range={FrameRange}, rect=({X:F2},{Y:F2},{Width:F2},{Height:F2})");
+            }));
         }
 
         private void StopTransitionSwapTimer()
@@ -566,6 +607,8 @@ namespace NeeView.PageFrames
             var old = Rect;
 
             var size = _content.GetFrameSize();
+            var oldWidth = old.Width;
+            var oldHeight = old.Height;
             var horizontalDuration = size.Width > old.Width ? duration : 0.0;
             var verticalDuration = size.Height > old.Height ? duration : 0.0;
             SetWidth(size.Width, horizontalDuration);
@@ -599,6 +642,11 @@ namespace NeeView.PageFrames
                     SetY(old.Top - (Height - old.Height) * 0.5, verticalDuration);
                     break;
             }
+
+            Trace.WriteLine(
+                $"PFDBG: UpdateFrame range={FrameRange}, old=({old.Left:F2},{old.Top:F2},{oldWidth:F2},{oldHeight:F2}), " +
+                $"size=({size.Width:F2},{size.Height:F2}), new=({X:F2},{Y:F2},{Width:F2},{Height:F2}), " +
+                $"align=({HorizontalAlignment},{VerticalAlignment}), hdrEnabled={Config.Current.Image.Standard.IsHdrDisplayEnabled}");
         }
 
         public void ResetLayout()

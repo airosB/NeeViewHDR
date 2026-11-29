@@ -34,8 +34,6 @@ namespace NeeView
         private readonly int _index;
         private readonly ViewContentLoadQueue _loadQueue;
         private IViewContentStrategy? _strategy;
-
-
         /// <summary>
         /// ページ要素の表示物
         /// </summary>
@@ -326,8 +324,13 @@ namespace NeeView
                         {
                             if (ContainsHdrSwapChainContent(previousContent) && Config.Current.Image.Standard.IsHdrDisplayEnabled)
                             {
-                                Trace.WriteLine("HDRDBG: Use neutral HDR loading placeholder to avoid stale-frame flash.");
-                                return new ViewContentData(CreateHdrLoadingPlaceholder(), ViewContentState.Loading);
+                                if (_context.ViewScrollContext.IsScrolling())
+                                {
+                                    Trace.WriteLine("HDRDBG: Keep current HDR frame while next source is loading (page-move active).");
+                                    return new ViewContentData(previousContent, ViewContentState.Loading);
+                                }
+
+                                Trace.WriteLine("HDRDBG: Release previous HDR frame at scroll-idle and show loading content.");
                             }
                             else
                             {
@@ -423,45 +426,6 @@ namespace NeeView
             }
 
             return false;
-        }
-
-        private static FrameworkElement CreateHdrLoadingPlaceholder()
-        {
-            // Keep loading visuals non-black in HDR to reduce blackout perception
-            // without reintroducing stale previous-frame flashes.
-            var configured = Config.Current.Book.LoadingPageColor;
-            var minLuma = 56; // avoid perceptual blackout in HDR transition gaps
-            var clamped = Color.FromRgb(
-                (byte)Math.Max(configured.R, minLuma),
-                (byte)Math.Max(configured.G, minLuma),
-                (byte)Math.Max(configured.B, minLuma));
-            var background = new SolidColorBrush(clamped);
-            background.Freeze();
-
-            var grid = new Grid()
-            {
-                Background = background,
-                Children =
-                {
-                    new TextBlock()
-                    {
-                        Text = "Loading",
-                        Foreground = Brushes.Gray,
-                        FontSize = 18,
-                        HorizontalAlignment = HorizontalAlignment.Center,
-                        VerticalAlignment = VerticalAlignment.Center,
-                        Margin = new Thickness(0, -36, 0, 0),
-                    },
-                    new ProgressRing()
-                    {
-                        Foreground = Brushes.Gray,
-                        HorizontalAlignment = HorizontalAlignment.Center,
-                        VerticalAlignment = VerticalAlignment.Center,
-                    }
-                }
-            };
-
-            return grid;
         }
 
         private IViewContentStrategy CreateStrategy(object data)
