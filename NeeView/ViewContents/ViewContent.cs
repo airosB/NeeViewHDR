@@ -165,6 +165,15 @@ namespace NeeView
                 AttachSourceSubscriptions();
             }
 
+            // リサイクルで別ページに割り当て直されたときは古いページのコンテンツを残さない。
+            // DataState.None で "Keep previous image frame" ブランチが誤画像を返すのを防ぐ。
+            // _strategy は残す: OnSourceChanged() → RequestLoadViewSource() の経路が必要なため。
+            if (pageChanged)
+            {
+                Trace.WriteLine("HDRDBG: Page changed on recycled container. Clearing stale content.");
+                Content = null;
+            }
+
             // 強制更新であれば読み込み前に一度コンテンツ生成をしておく
             if (force || isViewSourceChanged)
             {

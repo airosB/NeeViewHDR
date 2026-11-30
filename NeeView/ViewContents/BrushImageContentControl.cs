@@ -17,7 +17,7 @@ namespace NeeView
         protected override TargetElement CreateTarget(ImageSource imageSource, Rect viewbox)
         {
             var rectangle = new Rectangle();
-            rectangle.Fill = BrushImageContentTools.CreateImageBrush(imageSource, viewbox, Stretch.Fill);
+            rectangle.Fill = BrushImageContentTools.CreateImageBrush(imageSource, viewbox, Stretch.Uniform);
             rectangle.HorizontalAlignment = HorizontalAlignment.Stretch;
             rectangle.VerticalAlignment = VerticalAlignment.Stretch;
 

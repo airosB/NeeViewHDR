@@ -111,7 +111,7 @@ namespace NeeView
                 Fill = BrushImageContentTools.CreateImageBrush(
                     transitionFallbackImage,
                     viewbox,
-                    initialPreferHdrPresentation ? Stretch.Uniform : Stretch.Fill),
+                    Stretch.Uniform),
                 Visibility = Visibility.Visible,
                 IsHitTestVisible = false,
             };
@@ -126,6 +126,7 @@ namespace NeeView
                 // request ids as stale.
                 if (e.RequestId < _pendingRequestId || !ReferenceEquals(e.Bitmap, _bitmapSource))
                 {
+                    Trace.WriteLine($"HDRDBG: FramePresented filtered. reqId={e.RequestId}, pendingReqId={_pendingRequestId}, bitmapMatch={ReferenceEquals(e.Bitmap, _bitmapSource)}, hdrMode={IsHdrFrameHoldMode()}");
                     UpdateDebugOverlay($"FramePresented(stale:{e.RequestId})");
                     return;
                 }
@@ -294,6 +295,7 @@ namespace NeeView
 
         private void OnCurrentFramePresented(string stage, bool isFirstFramePresented, int outputWidth = 0, int outputHeight = 0)
         {
+            Trace.WriteLine($"HDRDBG: OnCurrentFramePresented stage={stage}, hdrMode={IsHdrFrameHoldMode()}, isFirst={isFirstFramePresented}, output={outputWidth}x{outputHeight}, stable={_stablePresentedOutputCount}, postFirst={_postFirstFramePresentedCount}, hasFirst={_hasFirstFramePresentedForCurrentRequest}, ready={_isReadyForDisplayRaised}, req={_pendingRequestId}");
             if (IsHdrFrameHoldMode())
             {
                 if (_isReadyForDisplayRaised)

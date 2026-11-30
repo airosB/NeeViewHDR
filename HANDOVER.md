@@ -4,19 +4,18 @@
 - 実装開始前の初期条件、ログ運用、再現手順、最初の着手順: [HANDOVER_BOOTSTRAP.md](HANDOVER_BOOTSTRAP.md)
 - 2026-11-30時点の即時引き継ぎパック（再現状況、ログ読解、作業指示文）: [HDR_DEBUG_HANDOFF_2026-11-30.md](HDR_DEBUG_HANDOFF_2026-11-30.md)
 
-## 2026-11-30 再発時点の最新状況（最優先）
-- ユーザー報告: 「再発」。
-- 最新抽出ログ: `artifacts/hdrdiag/_latest_extract_repro_user_report_tail8000.txt`
-- 直近サマリ:
-  1. `HDRGEN: ready generation=0`
-  2. `HDRGEN: committed generation=0`
-  3. `HDRGEN: watchdog-timeout=2`
-  4. `Keep current HDR frame while next source is loading=0`（旧フレーム維持経路は抑制済み）
-  5. `Suppress swapchain continuation for non-ready HDR source=3`
-- 重要観測:
-  1. 今回の再発は「旧フレーム維持貼り付き」ではなく「HDR遷移がReady/Commitに到達しない」経路。
-  2. `HDR-hold ready-host-only` / `Reveal host in HDR-hold ...` が再現ログに出ていない。
-  3. つまり `HdrSwapChainImageContentControl.ReadyForDisplay` 未発火が主因候補。
+## 2026-11-30 解決済み: アスペクト比崩れ（SDRフォールバック）
+
+- **実際の症状**: HDR+SDR 混在の高速ナビゲーション中に、目的の HDR 画像に止まった瞬間、約1秒間だけ**アスペクト比が崩れた SDR 画像**が表示されてから正しい HDR 画像に切り替わる。
+- **根本原因**: `Stretch.Fill` が2か所で残っていた。
+  1. `BrushImageContentControl.CreateTarget` — Suppress 経路（HDR→PNG）で縦長 PNG をランドスケープコンテナに引き延ばす。
+  2. `HdrSwapChainImageContentControl._fallbackRectangle` — コンストラクタ実行順序バグにより `initialPreferHdrPresentation` が常に false になり、HDR モードでも `Stretch.Fill` を使用していた。
+- **状態**: 解決済み（後述「直近で実施済みの変更」参照）。
+
+### 以前の再発報告（HDRGEN ready=0 問題、現時点では未再現）
+- `HDRGEN: ready generation=0`、`committed generation=0`、`watchdog-timeout=2` という状態が一時期観測されていた。
+- 解決後ログでは `HDR transition committed reason=ready=1`、`aspect-mismatch-warning=0` を確認。
+- ReadyForDisplay 未発火が独立した問題として再発する可能性は排除できていないが、現時点では症状なし。
 
 ## 直近で実施済みの変更（2026-11-30）
 1. `ViewContent` のHDR旧フレーム維持条件を設定値依存から実スクロール状態依存へ変更。
@@ -24,27 +23,36 @@
 2. `HdrSwapChainImageContentControl` の安定出力待ち閾値を緩和。
 	- `RequiredStablePresentedOutputFrames: 2 -> 1`
 3. watchdogは強制コミットしない方針を維持（HANDOVER方針準拠）。
+4. `BrushImageContentControl.CreateTarget`: `Stretch.Fill` → `Stretch.Uniform`。
+	- Suppress 経路（前の制御が HDR、次が PNG）で縦長画像がランドスケープコンテナに引き伸ばされるアスペクト比崩れを修正。
+5. `HdrSwapChainImageContentControl.CreateTarget` の `_fallbackRectangle`: 常に `Stretch.Uniform` を使用するよう変更。
+	- `initialPreferHdrPresentation ? Stretch.Uniform : Stretch.Fill` の条件式を撤去。コンストラクタの実行順序上 `_preferHdrPresentation` は `CreateTarget` 時点でセットされておらず、HDR モードでも `Stretch.Fill` になっていた。
+6. `ViewContent.SetSource` の `pageChanged` ガード: `_strategy` のクリアを削除し、`Content = null` のみ残すよう修正。
+	- `_strategy` を null にすると `OnSourceChanged` → `strategy.OnSourceChanged()` → `RequestLoadViewSource()` の経路が途絶え、リサイクルコンテナで HDR JPEG がロード中から進まなくなる回帰が発生したため。
+	- `Content = null` だけで `DataState.None` の "Keep previous image frame" ブランチの誤画像返しは防止できる（`Content is FrameworkElement` が false になるため）。
 
 ## 次エージェントへの最短指示（コピー用）
 以下をそのまま次エージェントへ渡すこと。
 
 1. [HDR_DEBUG_HANDOFF_2026-11-30.md](HDR_DEBUG_HANDOFF_2026-11-30.md) を最初に読む。
-2. 再現を実施後、以下を実行して最新ログを再抽出する。
-	- `./tools/HdrDiag/Extract-HdrTimeline.ps1 -TailLines 8000 | Tee-Object -FilePath artifacts/hdrdiag/_latest_extract_repro_agent_followup_tail8000.txt`
-3. 抽出結果で以下の順に確認する。
-	- `HDRGEN ready/committed/watchdog-timeout`
-	- `HDR-hold ready-host-only` と `Reveal host in HDR-hold ...` の有無
+2. 高速 HDR+SDR 混在ナビゲーションを再現後、以下を実行して最新ログを再抽出する。
+	- `./tools/HdrDiag/Extract-HdrTimeline.ps1 | Tee-Object -FilePath artifacts/hdrdiag/_latest_extract_repro_agent_followup.txt`
+3. 抽出サマリで以下を確認する。
+	- `HDR transition committed reason=ready` が増えているか（HDRGEN 世代が正常に流れているか）
 	- `Suppress swapchain continuation for non-ready HDR source` の件数と時系列
-4. watchdog強制コミットは禁止（forcedCommit=false方針を維持）。
-5. `ReadyForDisplay` 未発火経路を優先解析し、必要なら `OnCurrentFramePresented` 周辺に追加ログを入れて原因を特定する。
+	- `aspect-mismatch-warning` が出ていないか
+4. 次の実装優先順（P1）に従う。
+	- 「ベース先出し経路の抑制」→「Host/Fallback可視連続性改善」の順を守る。
+5. watchdog強制コミットは禁止（forcedCommit=false方針を維持）。
 6. 修正後は `dotnet build NeeView/NeeView.csproj -c Debug -nologo -v minimal` でビルド確認する。
 
 ## 目的
 HDR切替で発生する黒ベタ、旧フレームちらつき、輝度ちらつきを抑止し、品質優先で表示一貫性を確保する。
 
-## 進捗サマリ（2026-11-29時点）
+## 進捗サマリ（2026-11-30時点）
 - P0の主要項目は実装済み。
-- ただし高速連打時の体感改善は限定的で、主因はP1領域（Host/Fallback可視連続性、ベース先出し抑制）に残っている可能性が高い。
+- P1 の SDRフォールバック アスペクト比崩れ（Stretch.Fill 2か所）は解決済み。
+- 高速連打時の体感改善は継続中。主因は残P1（Host/Fallback可視連続性、ベース先出し抑制）に残っている可能性が高い。
 
 ### 実装済み（P0）
 1. 420ms閾値分岐を撤去し、HDR読込中は現フレーム維持へ変更。
@@ -54,6 +62,10 @@ HDR切替で発生する黒ベタ、旧フレームちらつき、輝度ちら�
 5. 非アクティブcontainerでの可視コミットを抑止（inactive-commit-suppressed）。
 6. HDR表示時にPageMoveType.Fade経路を使わずScroll系へ固定。
 7. 遅延MoveToに要求世代ガードを追加し、古い非同期要求のUI実行を抑止。
+
+### 実装済み（P1 一部）
+1. `BrushImageContentControl` / `HdrSwapChainImageContentControl._fallbackRectangle` の `Stretch.Fill` を `Stretch.Uniform` へ変更し、SDRフォールバック表示のアスペクト比崩れを解消。
+2. `ViewContent.SetSource` の `pageChanged` ガードで `Content = null` のみ実施（`_strategy` は保持）し、リサイクルコンテナでの誤画像表示とロードスタックの両方を解決。
 
 ### 現時点の評価
 1. reason=watchdogコミットは抑止できている。
@@ -180,14 +192,14 @@ HDR切替で発生する黒ベタ、旧フレームちらつき、輝度ちら�
 ## 次セッションへの指示文（コピー用）
 以下を次セッション冒頭で実行すること。
 
-1. [HANDOVER.md](HANDOVER.md) と [HANDOVER_BOOTSTRAP.md](HANDOVER_BOOTSTRAP.md) を読み、P0は完了扱いとしてP1最優先で着手する。
-2. 実装順は「ベース先出し抑制」→「Host/Fallback可視連続性改善」の順を守る。
-3. watchdogを表示強制トリガへ戻さない。
+1. [HANDOVER.md](HANDOVER.md) と [HDR_DEBUG_HANDOFF_2026-11-30.md](HDR_DEBUG_HANDOFF_2026-11-30.md) を読む。P0 と「P1 一部（Stretch.Uniform）」は完了扱い。
+2. 残P1 の実装順は「ベース先出し抑制」→「Host/Fallback可視連続性改善」の順を守る。
+3. watchdogを表示強制トリガへ戻さない（forcedCommit=false維持）。
 4. 未Ready世代を暫定表示しない。
 5. HDRでもpreviousOverlay有効化案は採用しない。
 6. 変更後は `dotnet build NeeView/NeeView.csproj -c Debug -nologo -v minimal` を実行する。
-7. 高速連打を再現し、`powershell -ExecutionPolicy Bypass -File .\\tools\\HdrDiag\\Extract-HdrTimeline.ps1` を実行して結果を確認する。
-8. PR説明には、体感評価とログサマリ（ready/watchdog、HDRGEN、inactive-commit-suppressed）を必ず添付する。
+7. 高速 HDR+SDR 混在ナビゲーションを再現し、`powershell -ExecutionPolicy Bypass -File .\\tools\\HdrDiag\\Extract-HdrTimeline.ps1` を実行する。
+8. PR説明には、体感評価とログサマリ（ready/watchdog、HDRGEN、inactive-commit-suppressed、aspect-mismatch-warning）を必ず添付する。
 
 ## 備考
 - 品質優先モードでは、未準備フレームを無理に見せないことを最優先とする。
