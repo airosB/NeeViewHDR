@@ -148,6 +148,10 @@ namespace NeeView
             var angleChanged = _angle != angle;
             var pageChanged = _element.Page != element.Page;
 
+            // LayoutSize は LayoutScale にのみ依存する。RenderScale/BaseScale（マウスホイールズーム等）では変化しない。
+            // 更新前に取得して、LayoutSize が変わっていない場合のリロードをスキップするために使う。
+            var oldLayoutSize = LayoutSize;
+
             _element = element;
             _scale = scale;
             _angle = angle;
@@ -187,8 +191,18 @@ namespace NeeView
                 }
             }
 
+            // RenderScale/BaseScale のみの変化（マウスホイールズーム等）は LayoutSize を変えない。
+            // その場合はリロードをスキップする。ズームは祖先 Canvas の RenderTransform で即座に反映される。
+            // リロードすると HDR 遷移オーバーレイが発生し、ズームが遅延して別画像に見える問題が起きる。
+            var isLayoutSizeChanged = LayoutSize != oldLayoutSize;
+            var needsSourceReload = force || isViewSourceChanged || pageChanged || angleChanged || isLayoutSizeChanged;
+            Trace.WriteLine($"HDRDBG: SetSource needsReload={needsSourceReload} force={force} vsChange={isViewSourceChanged} pageChange={pageChanged} angleChange={angleChanged} layoutChange={isLayoutSizeChanged} entry={ArchiveEntry}");
+
             LocalDebug.WriteLine($"OnSourceChanged: {ArchiveEntry} ({LayoutSize})");
-            OnSourceChanged();
+            if (needsSourceReload)
+            {
+                OnSourceChanged();
+            }
         }
 
         private void AttachSourceSubscriptions()
@@ -202,6 +216,13 @@ namespace NeeView
             if (_disposedValue) return;
 
             _strategy?.OnSourceChanged();
+        }
+
+        public void NotifyRenderTransformChanged()
+        {
+            if (_disposedValue) return;
+
+            (_strategy as ImageViewContentStrategy)?.NotifyRenderTransformChanged();
         }
 
 

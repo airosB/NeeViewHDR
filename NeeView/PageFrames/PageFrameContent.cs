@@ -106,6 +106,7 @@ namespace NeeView.PageFrames
             UpdatePageSubscriptions();
 
             _activity = activity;
+            _disposables.Add(_activity.SubscribePropertyChanged(nameof(PageFrameActivity.IsSelected), Activity_IsSelectedChanged));
 
             _transform = transform;
             _disposables.Add(_transform);
@@ -223,6 +224,16 @@ namespace NeeView.PageFrames
         }
 
 
+        private void Activity_IsSelectedChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+        {
+            // 表示対象から外れたタイミングでズーム・パンをリセットする。
+            // 次に同じコンテナが再表示されるときはデフォルト状態になる。
+            if (!_activity.IsSelected)
+            {
+                _transform.ResetPerSlotTransform();
+            }
+        }
+
         private void Page_SizeChanged(object? sender, EventArgs e)
         {
             LocalDebug.WriteLine($"Page.SizeChanged: Call, {((Page?)sender)?.Size}");
@@ -314,6 +325,12 @@ namespace NeeView.PageFrames
             _pageFrame = pageFrame;
             _nextPage = nextPage;
             UpdatePageSubscriptions();
+
+            // 別のページに使い回されたときは、ズームや位置もそのページのものに付け替える。
+            // 付け替えの通知で古いページの要素を読み込み直さないよう、いったん購読を外す。
+            // 購読は後の UpdateTransform() でつなぎ直される。
+            DetachTransform();
+            _transform.SetSourceKey(PageFrameTransformTool.CreateKey(_pageFrame));
 
             var scale = CreateElementScale();
             Trace.WriteLine($"HDRDBG: PageFrameContent.SetSource frame={_pageFrame.FrameRange}, oldCount={_viewContents.Count}, newCount={_pageFrame.Elements.Count}, isForce={isForce}");
@@ -545,6 +562,12 @@ namespace NeeView.PageFrames
                     //viewContent.SetRenderScale(scale);
                 }
             }
+
+            // ズーム・パン等の変化を HDR の HWND 位置に反映する。SDR では何もしない。
+            foreach (var viewContent in _viewContents)
+            {
+                viewContent.NotifyRenderTransformChanged();
+            }
         }
 
         private void ViewBaseScaleTransform_ScaleChanged(object? sender, EventArgs e)
@@ -553,6 +576,7 @@ namespace NeeView.PageFrames
             foreach (var viewContent in _viewContents)
             {
                 viewContent.SetSource(viewContent.Element, scale, _pageFrame.Angle, false);
+                viewContent.NotifyRenderTransformChanged();
             }
         }
 

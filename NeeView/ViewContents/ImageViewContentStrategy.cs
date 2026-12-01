@@ -95,6 +95,13 @@ namespace NeeView
             _viewContent.RequestLoadViewSource(CancellationToken.None);
         }
 
+        public void NotifyRenderTransformChanged()
+        {
+            if (_disposedValue) return;
+
+            (_imageControl as HdrSwapChainImageContentControl)?.NotifyRenderTransformChanged();
+        }
+
         public FrameworkElement CreateLoadedContent(object data)
         {
             if (_disposedValue) throw new ObjectDisposedException(this.GetType().FullName);

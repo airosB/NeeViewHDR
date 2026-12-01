@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -18,6 +19,8 @@ using Vortice.Direct3D11;
 using Vortice.DXGI;
 using Vortice.Mathematics;
 using static Vortice.Direct3D11.D3D11;
+using Rect = System.Windows.Rect;
+using Vector = System.Windows.Vector;
 
 namespace NeeView
 {
@@ -65,7 +68,11 @@ namespace NeeView
         private static ID3D11DeviceContext? _sharedContext;
         private static int _sharedDeviceRefCount;
 
-        private HwndSource? _source;
+        // スワップチェーンを載せる子ウィンドウ。WPF の描画先 (HwndSource) にはしない。
+        // HwndSource にすると WPF 自身の描画面が同じウィンドウに作られ、大きくズームしたときに
+        // 描画スレッドが失敗したり、黒い面が残ったりする原因になる。
+        private IntPtr _hwnd;
+        private IntPtr _parentHwnd;
         private ID3D11Device? _device;
         private ID3D11DeviceContext? _context;
         private IDXGISwapChain1? _swapChain;
@@ -297,27 +304,50 @@ namespace NeeView
         private struct PixelShaderConstants
         {
             public Vector4 UvRect;
+            public Vector4 MapOrigin;
+            public Vector4 MapAxisY;
             public Vector4 OutputParams;
             public Vector4 GainParams0;
             public Vector4 GainParams1;
         }
 
+        public HdrSwapChainHost()
+        {
+            // マウスとキーボードの操作は、下にある WPF の要素で受け取る。
+            Focusable = false;
+            IsHitTestVisible = false;
+            Loaded += HdrSwapChainHost_Loaded;
+            Unloaded += HdrSwapChainHost_Unloaded;
+        }
+
         protected override HandleRef BuildWindowCore(HandleRef hwndParent)
         {
             Trace.WriteLine($"HDRDBG: BuildWindowCore actual={ActualWidth:0.##}x{ActualHeight:0.##}, parent=0x{hwndParent.Handle.ToInt64():X}");
-            var parameters = new HwndSourceParameters("NeeViewHdrSwapChainHost")
-            {
-                ParentWindow = hwndParent.Handle,
-                WindowStyle = unchecked((int)(0x40000000 | 0x10000000)), // WS_CHILD | WS_VISIBLE
-                Width = Math.Max(1, (int)Math.Ceiling(ActualWidth)),
-                Height = Math.Max(1, (int)Math.Ceiling(ActualHeight)),
-            };
+            EnsureHostWindowClass();
 
-            _source = new HwndSource(parameters);
+            // 大きさは表示位置の計算後に決めるので、最初は 0x0 で作る。
+            // WS_DISABLED を付けて、マウスの操作が親ウィンドウ（WPF 側）に届くようにする。
+            var hwnd = CreateWindowEx(
+                WS_EX_NOPARENTNOTIFY,
+                HostWindowClassName,
+                string.Empty,
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_DISABLED,
+                0, 0, 0, 0,
+                hwndParent.Handle,
+                IntPtr.Zero,
+                GetModuleHandle(null),
+                IntPtr.Zero);
+            if (hwnd == IntPtr.Zero)
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+
+            _hwnd = hwnd;
+            _parentHwnd = hwndParent.Handle;
             _hasPresentedFrame = false;
             InitializeDevice();
             InitializeShaderPipeline();
-            Trace.WriteLine($"HDRDBG: BuildWindowCore completed hwnd=0x{_source.Handle.ToInt64():X}, shaderAvailable={_isShaderPipelineAvailable}");
+            Trace.WriteLine($"HDRDBG: BuildWindowCore completed hwnd=0x{_hwnd.ToInt64():X}, shaderAvailable={_isShaderPipelineAvailable}");
 
             if (_currentBitmap is not null)
             {
@@ -325,7 +355,7 @@ namespace NeeView
                 PresentCurrentBitmap();
             }
 
-            return new HandleRef(this, _source.Handle);
+            return new HandleRef(this, _hwnd);
         }
 
         protected override void DestroyWindowCore(HandleRef hwnd)
@@ -334,10 +364,119 @@ namespace NeeView
             _hasPresentedFrame = false;
             _deferredPresentTimer?.Stop();
             _isDeferredPresentQueued = false;
+            StopGeometryTracking();
+            _geometry = null;
+            _appliedWindowRect = null;
             ReleaseDevice();
-            _source?.Dispose();
-            _source = null;
+            if (hwnd.Handle != IntPtr.Zero)
+            {
+                DestroyWindow(hwnd.Handle);
+            }
+            _hwnd = IntPtr.Zero;
         }
+
+        #region 子ウィンドウ
+
+        private const string HostWindowClassName = "NeeViewHdrSwapChainHostWindow";
+        private const uint WS_CHILD = 0x40000000;
+        private const uint WS_VISIBLE = 0x10000000;
+        private const uint WS_DISABLED = 0x08000000;
+        private const uint WS_CLIPSIBLINGS = 0x04000000;
+        private const uint WS_EX_NOPARENTNOTIFY = 0x00000004;
+        private const uint WM_ERASEBKGND = 0x0014;
+        private const uint WM_MOUSEACTIVATE = 0x0021;
+        private const uint WM_NCHITTEST = 0x0084;
+        private const int HTTRANSPARENT = -1;
+        private const int MA_NOACTIVATE = 3;
+        private const int ERROR_CLASS_ALREADY_EXISTS = 1410;
+
+        private delegate IntPtr HostWindowProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        // ネイティブ側から呼ばれる間、デリゲートが回収されないように static で持つ。
+        private static readonly HostWindowProcDelegate _hostWindowProc = HostWindowProc;
+        private static readonly object _hostWindowClassLock = new();
+        private static bool _isHostWindowClassRegistered;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WNDCLASSEX
+        {
+            public uint cbSize;
+            public uint style;
+            public IntPtr lpfnWndProc;
+            public int cbClsExtra;
+            public int cbWndExtra;
+            public IntPtr hInstance;
+            public IntPtr hIcon;
+            public IntPtr hCursor;
+            public IntPtr hbrBackground;
+            public string? lpszMenuName;
+            public string lpszClassName;
+            public IntPtr hIconSm;
+        }
+
+        [DllImport("user32.dll", EntryPoint = "RegisterClassExW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern ushort RegisterClassEx(ref WNDCLASSEX lpwcx);
+
+        [DllImport("user32.dll", EntryPoint = "CreateWindowExW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateWindowEx(uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle, int x, int y, int nWidth, int nHeight, IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool DestroyWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", EntryPoint = "DefWindowProcW")]
+        private static extern IntPtr DefWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleW", CharSet = CharSet.Unicode)]
+        private static extern IntPtr GetModuleHandle(string? lpModuleName);
+
+        private static void EnsureHostWindowClass()
+        {
+            lock (_hostWindowClassLock)
+            {
+                if (_isHostWindowClassRegistered)
+                {
+                    return;
+                }
+
+                var windowClass = new WNDCLASSEX()
+                {
+                    cbSize = (uint)Marshal.SizeOf<WNDCLASSEX>(),
+                    lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_hostWindowProc),
+                    hInstance = GetModuleHandle(null),
+                    lpszClassName = HostWindowClassName,
+                };
+
+                if (RegisterClassEx(ref windowClass) == 0)
+                {
+                    var error = Marshal.GetLastWin32Error();
+                    if (error != ERROR_CLASS_ALREADY_EXISTS)
+                    {
+                        throw new Win32Exception(error);
+                    }
+                }
+
+                _isHostWindowClassRegistered = true;
+            }
+        }
+
+        private static IntPtr HostWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+        {
+            switch (msg)
+            {
+                case WM_NCHITTEST:
+                    // マウスの当たり判定を素通りさせ、下にある親ウィンドウに操作を渡す。
+                    return new IntPtr(HTTRANSPARENT);
+                case WM_MOUSEACTIVATE:
+                    return new IntPtr(MA_NOACTIVATE);
+                case WM_ERASEBKGND:
+                    // 背景はスワップチェーンが描くので、GDI での塗りつぶしはしない。
+                    return new IntPtr(1);
+            }
+
+            return DefWindowProc(hWnd, msg, wParam, lParam);
+        }
+
+        #endregion
 
         public long PresentBitmap(BitmapSource bitmap, Int32Rect? sourceRect = null, bool preferHdrPresentation = true, string? ultraHdrPayloadKey = null)
         {
@@ -347,9 +486,9 @@ namespace NeeView
             _currentUltraHdrPayloadKey = ultraHdrPayloadKey;
             _currentRequestId = unchecked(++_nextRequestId);
 
-            if (_disposed || _source is null || _device is null || _context is null)
+            if (_disposed || _hwnd == IntPtr.Zero || _device is null || _context is null)
             {
-                Trace.WriteLine($"HDRDBG: PresentBitmap skipped disposed={_disposed}, sourceNull={_source is null}, deviceNull={_device is null}, contextNull={_context is null}");
+                Trace.WriteLine($"HDRDBG: PresentBitmap skipped disposed={_disposed}, hwndNull={_hwnd == IntPtr.Zero}, deviceNull={_device is null}, contextNull={_context is null}");
                 ScheduleDeferredPresent("PresentBitmapSkipped");
                 return _currentRequestId;
             }
@@ -371,7 +510,7 @@ namespace NeeView
             base.OnRenderSizeChanged(sizeInfo);
             Trace.WriteLine($"HDRDBG: OnRenderSizeChanged new={sizeInfo.NewSize.Width:0.##}x{sizeInfo.NewSize.Height:0.##}");
 
-            if (_disposed || _source is null)
+            if (_disposed || _hwnd == IntPtr.Zero)
             {
                 return;
             }
@@ -382,15 +521,481 @@ namespace NeeView
             }
         }
 
-        private void PresentCurrentBitmap()
+        #region 表示位置
+
+        /// <summary>
+        /// 子ウィンドウの位置と、その中での画像の配置。
+        /// 座標はすべて親ウィンドウのクライアント領域のデバイスピクセルで、
+        /// 角の座標は子ウィンドウの左上を原点にした値になる。
+        /// </summary>
+        private readonly struct PresentationGeometry
+        {
+            public PresentationGeometry(Int32Rect window, int clipWidth, int clipHeight, Point topLeft, Point topRight, Point bottomLeft, int outputWidth, int outputHeight)
+            {
+                Window = window;
+                ClipWidth = clipWidth;
+                ClipHeight = clipHeight;
+                TopLeft = topLeft;
+                TopRight = topRight;
+                BottomLeft = bottomLeft;
+                OutputWidth = outputWidth;
+                OutputHeight = outputHeight;
+            }
+
+            /// <summary>子ウィンドウの位置と大きさ。画面に見えている部分だけになる</summary>
+            public Int32Rect Window { get; }
+
+            /// <summary>切り抜き範囲の大きさ。子ウィンドウが取りうる最大の大きさになる</summary>
+            public int ClipWidth { get; }
+            public int ClipHeight { get; }
+
+            /// <summary>画像の左上・右上・左下の角の位置</summary>
+            public Point TopLeft { get; }
+            public Point TopRight { get; }
+            public Point BottomLeft { get; }
+
+            /// <summary>ズームを含まないレイアウト上の大きさ。表示準備の判定に使う</summary>
+            public int OutputWidth { get; }
+            public int OutputHeight { get; }
+
+            public bool IsWindowEmpty => Window.Width <= 0 || Window.Height <= 0;
+
+            public static PresentationGeometry CreateEmpty(int outputWidth, int outputHeight)
+            {
+                return new PresentationGeometry(new Int32Rect(0, 0, 0, 0), 0, 0, default, default, default, outputWidth, outputHeight);
+            }
+
+            public bool IsSameAs(PresentationGeometry other)
+            {
+                const double epsilon = 0.01;
+                return Window == other.Window
+                    && ClipWidth == other.ClipWidth
+                    && ClipHeight == other.ClipHeight
+                    && OutputWidth == other.OutputWidth
+                    && OutputHeight == other.OutputHeight
+                    && (TopLeft - other.TopLeft).Length < epsilon
+                    && (TopRight - other.TopRight).Length < epsilon
+                    && (BottomLeft - other.BottomLeft).Length < epsilon;
+            }
+        }
+
+        // D3D11 のテクスチャの一辺の上限
+        private const int MaxSwapChainDimension = 16384;
+
+        // 変化が止まってから追跡をやめるまでのフレーム数
+        private const int GeometryTrackingIdleFrames = 8;
+
+        private PresentationGeometry? _geometry;
+        private Int32Rect? _appliedWindowRect;
+        private bool _isGeometryTrackingHooked;
+        private int _geometryTrackingIdleCount;
+        private readonly List<Transform> _watchedTransforms = new();
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Win32Rect { public int left; public int top; public int right; public int bottom; }
+
+        [DllImport("user32.dll", SetLastError = false)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll", SetLastError = false)]
+        private static extern bool GetClientRect(IntPtr hWnd, out Win32Rect lpRect);
+
+        [DllImport("user32.dll", SetLastError = false)]
+        private static extern bool InvalidateRect(IntPtr hWnd, ref Win32Rect lpRect, bool bErase);
+
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_NOCOPYBITS = 0x0100;
+
+        protected override void OnWindowPositionChanged(System.Windows.Rect rcBoundingBox)
+        {
+            // base はレイアウト上の矩形にウィンドウを合わせるだけで、切り抜きを考えないので呼ばない。
+            // 位置と大きさは UpdatePresentationGeometry() ですべて決める。
+            UpdatePresentationGeometry();
+        }
+
+        /// <summary>
+        /// ズーム・パンなどの変化を受けて、子ウィンドウの位置を追いかける。
+        /// 変化はアニメーションで少しずつ進むことがあるので、止まるまで毎フレーム確認する。
+        /// </summary>
+        public void RequestGeometryUpdate()
+        {
+            if (_disposed || _hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            _geometryTrackingIdleCount = 0;
+            if (_isGeometryTrackingHooked)
+            {
+                return;
+            }
+
+            CompositionTarget.Rendering += OnGeometryTrackingRendering;
+            _isGeometryTrackingHooked = true;
+        }
+
+        private void StopGeometryTracking()
+        {
+            if (!_isGeometryTrackingHooked)
+            {
+                return;
+            }
+
+            CompositionTarget.Rendering -= OnGeometryTrackingRendering;
+            _isGeometryTrackingHooked = false;
+        }
+
+        private void OnGeometryTrackingRendering(object? sender, EventArgs e)
+        {
+            if (_disposed || _hwnd == IntPtr.Zero)
+            {
+                StopGeometryTracking();
+                return;
+            }
+
+            if (UpdatePresentationGeometry())
+            {
+                _geometryTrackingIdleCount = 0;
+                return;
+            }
+
+            _geometryTrackingIdleCount++;
+            if (_geometryTrackingIdleCount >= GeometryTrackingIdleFrames)
+            {
+                StopGeometryTracking();
+            }
+        }
+
+        // 祖先の RenderTransform の変化を監視する。
+        // ページ送りのスクロールなど、ここに通知が来ない変化もこれで拾う。
+        private void WatchAncestorTransforms()
+        {
+            UnwatchAncestorTransforms();
+
+            for (DependencyObject? current = this; current is not null; current = VisualTreeHelper.GetParent(current))
+            {
+                if (current is UIElement element && element.RenderTransform is Transform transform && !transform.IsFrozen)
+                {
+                    transform.Changed += OnWatchedTransformChanged;
+                    _watchedTransforms.Add(transform);
+                }
+            }
+        }
+
+        private void UnwatchAncestorTransforms()
+        {
+            foreach (var transform in _watchedTransforms)
+            {
+                transform.Changed -= OnWatchedTransformChanged;
+            }
+            _watchedTransforms.Clear();
+        }
+
+        private void OnWatchedTransformChanged(object? sender, EventArgs e)
+        {
+            RequestGeometryUpdate();
+        }
+
+        private void HdrSwapChainHost_Loaded(object sender, RoutedEventArgs e)
+        {
+            WatchAncestorTransforms();
+            RequestGeometryUpdate();
+        }
+
+        private void HdrSwapChainHost_Unloaded(object sender, RoutedEventArgs e)
+        {
+            UnwatchAncestorTransforms();
+            StopGeometryTracking();
+        }
+
+        /// <summary>
+        /// 表示位置を計算し直し、変わっていれば描き直す。
+        /// </summary>
+        /// <returns>表示位置が変わったとき true</returns>
+        private bool UpdatePresentationGeometry()
+        {
+            if (_disposed || _hwnd == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            if (!TryComputePresentationGeometry(out var geometry))
+            {
+                return false;
+            }
+
+            if (_geometry is PresentationGeometry current && current.IsSameAs(geometry))
+            {
+                return false;
+            }
+
+            _geometry = geometry;
+
+            if (_currentBitmap is not null && _device is not null && _context is not null)
+            {
+                // 描き直しの中でウィンドウも動かす。
+                PresentCurrentBitmap(syncInterval: 0);
+            }
+            else
+            {
+                ApplyWindowRect(geometry);
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// 子ウィンドウの位置と、その中での画像の配置を計算する。
+        /// 子ウィンドウは、画像のうち祖先の切り抜きと親ウィンドウの範囲に収まる部分だけにする。
+        /// こうすると、ウィンドウがビューの外にはみ出さず、極端にズームしても大きくなりすぎない。
+        /// </summary>
+        private bool TryComputePresentationGeometry(out PresentationGeometry geometry)
+        {
+            geometry = default;
+
+            if (_parentHwnd == IntPtr.Zero || ActualWidth <= 0.0 || ActualHeight <= 0.0)
+            {
+                return false;
+            }
+
+            var source = PresentationSource.FromVisual(this);
+            if (source?.CompositionTarget is null || source.RootVisual is not Visual root)
+            {
+                return false;
+            }
+
+            var toDevice = source.CompositionTarget.TransformToDevice;
+            if (VisualTreeHelper.GetTransform(root) is Transform rootTransform)
+            {
+                toDevice = rootTransform.Value * toDevice;
+            }
+
+            GeneralTransform toRoot;
+            try
+            {
+                toRoot = TransformToAncestor(root);
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+
+            // 画像の縦横比を保ったまま、コントロールの中央に収めた矩形
+            var hostWidth = ActualWidth;
+            var hostHeight = ActualHeight;
+            var imageX = 0.0;
+            var imageY = 0.0;
+            var imageWidth = hostWidth;
+            var imageHeight = hostHeight;
+            var (sampledWidth, sampledHeight) = GetSampledSize();
+            if (sampledWidth > 0 && sampledHeight > 0)
+            {
+                var sampledAspect = sampledWidth / (double)sampledHeight;
+                var hostAspect = hostWidth / hostHeight;
+                if (Math.Abs(sampledAspect - hostAspect) > 0.0001)
+                {
+                    if (sampledAspect > hostAspect)
+                    {
+                        imageHeight = hostWidth / sampledAspect;
+                        imageY = (hostHeight - imageHeight) * 0.5;
+                    }
+                    else
+                    {
+                        imageWidth = hostHeight * sampledAspect;
+                        imageX = (hostWidth - imageWidth) * 0.5;
+                    }
+                }
+            }
+
+            Point ToDevice(Point point) => toDevice.Transform(toRoot.Transform(point));
+
+            var topLeft = ToDevice(new Point(imageX, imageY));
+            var topRight = ToDevice(new Point(imageX + imageWidth, imageY));
+            var bottomLeft = ToDevice(new Point(imageX, imageY + imageHeight));
+            var bottomRight = ToDevice(new Point(imageX + imageWidth, imageY + imageHeight));
+
+            var imageBounds = new Rect(topLeft, topRight);
+            imageBounds.Union(bottomLeft);
+            imageBounds.Union(bottomRight);
+
+            // 切り抜き範囲は、親ウィンドウのクライアント領域から始めて、祖先の切り抜きと重ねていく。
+            if (!GetClientRect(_parentHwnd, out var clientRect))
+            {
+                return false;
+            }
+
+            var clip = new Rect(0, 0, Math.Max(0, clientRect.right - clientRect.left), Math.Max(0, clientRect.bottom - clientRect.top));
+            for (DependencyObject? current = this; current is not null && !clip.IsEmpty; current = VisualTreeHelper.GetParent(current))
+            {
+                if (current is not Visual visual)
+                {
+                    break;
+                }
+
+                var clipBounds = VisualTreeHelper.GetClip(visual)?.Bounds;
+                if (clipBounds is null && visual is UIElement element && element.ClipToBounds)
+                {
+                    clipBounds = new Rect(element.RenderSize);
+                }
+
+                if (clipBounds is Rect bounds)
+                {
+                    if (bounds.IsEmpty)
+                    {
+                        clip = Rect.Empty;
+                        break;
+                    }
+
+                    var rootBounds = ReferenceEquals(visual, root) ? bounds : visual.TransformToAncestor(root).TransformBounds(bounds);
+                    rootBounds.Transform(toDevice);
+                    clip.Intersect(rootBounds);
+                }
+
+                if (ReferenceEquals(current, root))
+                {
+                    break;
+                }
+            }
+
+            var layoutSize = toDevice.Transform(new Vector(hostWidth, hostHeight));
+            var outputWidth = Math.Max(1, (int)Math.Ceiling(Math.Abs(layoutSize.X)));
+            var outputHeight = Math.Max(1, (int)Math.Ceiling(Math.Abs(layoutSize.Y)));
+
+            var visible = imageBounds;
+            visible.Intersect(clip);
+            if (clip.IsEmpty || visible.IsEmpty)
+            {
+                geometry = PresentationGeometry.CreateEmpty(outputWidth, outputHeight);
+                return true;
+            }
+
+            var left = (int)Math.Round(visible.Left);
+            var top = (int)Math.Round(visible.Top);
+            var right = (int)Math.Round(visible.Right);
+            var bottom = (int)Math.Round(visible.Bottom);
+            var width = Math.Min(MaxSwapChainDimension, right - left);
+            var height = Math.Min(MaxSwapChainDimension, bottom - top);
+            if (width <= 0 || height <= 0)
+            {
+                geometry = PresentationGeometry.CreateEmpty(outputWidth, outputHeight);
+                return true;
+            }
+
+            var origin = new Vector(left, top);
+            geometry = new PresentationGeometry(
+                new Int32Rect(left, top, width, height),
+                Math.Min(MaxSwapChainDimension, (int)Math.Round(clip.Width)),
+                Math.Min(MaxSwapChainDimension, (int)Math.Round(clip.Height)),
+                topLeft - origin,
+                topRight - origin,
+                bottomLeft - origin,
+                outputWidth,
+                outputHeight);
+            return true;
+        }
+
+        private (int Width, int Height) GetSampledSize()
+        {
+            var bitmap = _currentBitmap;
+            if (bitmap is null || bitmap.PixelWidth <= 0 || bitmap.PixelHeight <= 0)
+            {
+                return (0, 0);
+            }
+
+            var sourceRect = NormalizeSourceRect(_currentSourceRect, bitmap.PixelWidth, bitmap.PixelHeight);
+            return (sourceRect?.Width ?? bitmap.PixelWidth, sourceRect?.Height ?? bitmap.PixelHeight);
+        }
+
+        /// <summary>
+        /// 子ウィンドウを指定の位置に動かす。
+        /// 元いた場所は親ウィンドウに描き直してもらい、黒い跡が残らないようにする。
+        /// </summary>
+        private void ApplyWindowRect(PresentationGeometry geometry)
+        {
+            if (_hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            var rect = geometry.Window;
+            if (_appliedWindowRect is Int32Rect applied && applied == rect)
+            {
+                return;
+            }
+
+            Trace.WriteLine($"HDRDBG: ApplyWindowRect pos=({rect.X},{rect.Y}) size={rect.Width}x{rect.Height}");
+            var previousRect = _appliedWindowRect;
+
+            // WndProc の WM_WINDOWPOSCHANGING でこの値を使うので、SetWindowPos より先に更新する。
+            _appliedWindowRect = rect;
+            SetWindowPos(_hwnd, IntPtr.Zero, rect.X, rect.Y, Math.Max(0, rect.Width), Math.Max(0, rect.Height), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+
+            if (previousRect is Int32Rect previous && previous.Width > 0 && previous.Height > 0 && _parentHwnd != IntPtr.Zero)
+            {
+                var invalid = new Win32Rect()
+                {
+                    left = previous.X,
+                    top = previous.Y,
+                    right = previous.X + previous.Width,
+                    bottom = previous.Y + previous.Height,
+                };
+                InvalidateRect(_parentHwnd, ref invalid, false);
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINDOWPOS
+        {
+            public IntPtr hwnd;
+            public IntPtr hwndInsertAfter;
+            public int x;
+            public int y;
+            public int cx;
+            public int cy;
+            public uint flags;
+        }
+
+        private const int WM_WINDOWPOSCHANGING = 0x0046;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+
+        protected override IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == WM_WINDOWPOSCHANGING && lParam != IntPtr.Zero)
+            {
+                // HwndHost は WM_WINDOWPOSCHANGING で、ウィンドウの位置と大きさを
+                // レイアウト上の矩形にズームをかけただけのもの（切り抜き前）に書き換えてしまう。
+                // そうなると描いた内容とウィンドウの位置がずれ、黒い領域やタイトルバーへのはみ出しが起きる。
+                // ここで base を呼ばずに、自分で計算した位置と大きさを入れる。
+                // まだ位置が決まっていないときは 0x0 にして、何も見えないようにする。
+                var rect = _appliedWindowRect ?? new Int32Rect(0, 0, 0, 0);
+                var windowPos = Marshal.PtrToStructure<WINDOWPOS>(lParam);
+                windowPos.x = rect.X;
+                windowPos.y = rect.Y;
+                windowPos.cx = Math.Max(0, rect.Width);
+                windowPos.cy = Math.Max(0, rect.Height);
+                windowPos.flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+                windowPos.flags |= SWP_NOCOPYBITS;
+                Marshal.StructureToPtr(windowPos, lParam, false);
+                handled = true;
+                return IntPtr.Zero;
+            }
+
+            return base.WndProc(hwnd, msg, wParam, lParam, ref handled);
+        }
+
+        #endregion
+
+        private void PresentCurrentBitmap(int syncInterval = 1)
         {
             try
             {
                 var watch = Stopwatch.StartNew();
                 var bitmap = _currentBitmap;
-                if (bitmap is null || _source is null || _device is null || _context is null)
+                if (bitmap is null || _hwnd == IntPtr.Zero || _device is null || _context is null)
                 {
-                    Trace.WriteLine($"HDRDBG: PresentCurrentBitmap skipped bitmapNull={bitmap is null}, sourceNull={_source is null}, deviceNull={_device is null}, contextNull={_context is null}");
+                    Trace.WriteLine($"HDRDBG: PresentCurrentBitmap skipped bitmapNull={bitmap is null}, hwndNull={_hwnd == IntPtr.Zero}, deviceNull={_device is null}, contextNull={_context is null}");
                     return;
                 }
 
@@ -408,22 +1013,30 @@ namespace NeeView
                 var sourceRect = NormalizeSourceRect(_currentSourceRect, bitmap.PixelWidth, bitmap.PixelHeight);
                 var presentWidth = sourceRect?.Width ?? bitmap.PixelWidth;
                 var presentHeight = sourceRect?.Height ?? bitmap.PixelHeight;
-                var swapChainSize = GetPreferredSwapChainSize(presentWidth, presentHeight);
 
-                EnsureSwapChain(swapChainSize.Width, swapChainSize.Height);
+                // 表示位置はその都度計算し直す。まだ計算できないときは、ウィンドウを 0x0 にしておく。
+                var geometry = TryComputePresentationGeometry(out var computed)
+                    ? computed
+                    : PresentationGeometry.CreateEmpty(presentWidth, presentHeight);
+                _geometry = geometry;
+
+                EnsureSwapChain(Math.Max(1, geometry.Window.Width), Math.Max(1, geometry.Window.Height), geometry.ClipWidth, geometry.ClipHeight);
                 if (_swapChain is null)
                 {
                     Trace.WriteLine("HDRDBG: PresentCurrentBitmap aborted because swapchain is null after EnsureSwapChain.");
+                    ApplyWindowRect(geometry);
                     return;
                 }
 
                 using var backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
                 var backBufferDesc = backBuffer.Description;
-                var outputWidth = (int)backBufferDesc.Width;
-                var outputHeight = (int)backBufferDesc.Height;
+
+                // 表示準備の判定には、ズームで変わらないレイアウト上の大きさを渡す。
+                var outputWidth = geometry.OutputWidth;
+                var outputHeight = geometry.OutputHeight;
 
                 string renderPath;
-                if (_isShaderPipelineAvailable && TryRenderWithShader(backBuffer, sourceRect, bitmap.PixelWidth, bitmap.PixelHeight, outputWidth, outputHeight))
+                if (_isShaderPipelineAvailable && TryRenderWithShader(backBuffer, sourceRect, bitmap.PixelWidth, bitmap.PixelHeight, geometry))
                 {
                     // Shader path rendered.
                     renderPath = _currentUltraHdrPayload is null
@@ -432,26 +1045,23 @@ namespace NeeView
                 }
                 else
                 {
-                    if (sourceRect.HasValue)
-                    {
-                        var rect = sourceRect.Value;
-                        var box = new Box(rect.X, rect.Y, 0, rect.X + rect.Width, rect.Y + rect.Height, 1);
-                        _context.CopySubresourceRegion(backBuffer, 0, 0, 0, 0, _sourceTexture, 0, box);
-                    }
-                    else
-                    {
-                        _context.CopyResource(backBuffer, _sourceTexture);
-                    }
+                    // シェーダーが使えないときは拡大縮小せずに左上へ写すだけになる。
+                    var rect = sourceRect ?? new Int32Rect(0, 0, bitmap.PixelWidth, bitmap.PixelHeight);
+                    var copyWidth = Math.Min(rect.Width, (int)backBufferDesc.Width);
+                    var copyHeight = Math.Min(rect.Height, (int)backBufferDesc.Height);
+                    var box = new Box(rect.X, rect.Y, 0, rect.X + copyWidth, rect.Y + copyHeight, 1);
+                    _context.CopySubresourceRegion(backBuffer, 0, 0, 0, 0, _sourceTexture, 0, box);
 
-                    _lastRenderedViewportWidth = outputWidth;
-                    _lastRenderedViewportHeight = outputHeight;
+                    _lastRenderedViewportWidth = copyWidth;
+                    _lastRenderedViewportHeight = copyHeight;
                     renderPath = "copy-fallback";
                 }
 
                 LogRenderPathTransition(renderPath, outputWidth, outputHeight, sourceRect);
                 LogAspectDiagnostics(bitmap, sourceRect, outputWidth, outputHeight);
 
-                _swapChain.Present(1, PresentFlags.None);
+                _swapChain.Present((uint)syncInterval, PresentFlags.None);
+                ApplyWindowRect(geometry);
                 _deferredPresentRetryCount = 0;
                 _isDeferredPresentQueued = false;
                 _deferredPresentTimer?.Stop();
@@ -529,10 +1139,10 @@ namespace NeeView
                 return;
             }
 
-            if (_source is null || _device is null || _context is null)
+            if (_hwnd == IntPtr.Zero || _device is null || _context is null)
             {
                 _deferredPresentRetryCount++;
-                Trace.WriteLine($"HDRDBG: DeferredPresent retry={_deferredPresentRetryCount}/{MaxDeferredPresentRetries}, reason={_deferredPresentReason}, sourceNull={_source is null}, deviceNull={_device is null}, contextNull={_context is null}");
+                Trace.WriteLine($"HDRDBG: DeferredPresent retry={_deferredPresentRetryCount}/{MaxDeferredPresentRetries}, reason={_deferredPresentReason}, hwndNull={_hwnd == IntPtr.Zero}, deviceNull={_device is null}, contextNull={_context is null}");
 
                 if (_deferredPresentRetryCount >= MaxDeferredPresentRetries)
                 {
@@ -548,29 +1158,10 @@ namespace NeeView
             PresentCurrentBitmap();
         }
 
-        private (int Width, int Height) GetPreferredSwapChainSize(int fallbackWidth, int fallbackHeight)
+        // WPF の論理座標から、親ウィンドウのデバイスピクセルへの変換。
+        private Matrix? GetTransformToDevice()
         {
-            if (!_isShaderPipelineAvailable)
-            {
-                return (fallbackWidth, fallbackHeight);
-            }
-
-            if (_source?.CompositionTarget is null)
-            {
-                return (fallbackWidth, fallbackHeight);
-            }
-
-            if (ActualWidth <= 0.0 || ActualHeight <= 0.0)
-            {
-                return (fallbackWidth, fallbackHeight);
-            }
-
-            var transform = _source.CompositionTarget.TransformToDevice;
-            var point = transform.Transform(new System.Windows.Point(ActualWidth, ActualHeight));
-            var width = Math.Max(1, (int)Math.Ceiling(point.X));
-            var height = Math.Max(1, (int)Math.Ceiling(point.Y));
-
-            return (width, height);
+            return PresentationSource.FromVisual(this)?.CompositionTarget?.TransformToDevice;
         }
 
         private void LogRenderPathTransition(string renderPath, int outputWidth, int outputHeight, Int32Rect? sourceRect)
@@ -597,9 +1188,8 @@ namespace NeeView
 
             var viewportWidth = 0;
             var viewportHeight = 0;
-            if (_source?.CompositionTarget is not null && ActualWidth > 0.0 && ActualHeight > 0.0)
+            if (GetTransformToDevice() is Matrix transform && ActualWidth > 0.0 && ActualHeight > 0.0)
             {
-                var transform = _source.CompositionTarget.TransformToDevice;
                 var viewport = transform.Transform(new System.Windows.Point(ActualWidth, ActualHeight));
                 viewportWidth = Math.Max(1, (int)Math.Ceiling(viewport.X));
                 viewportHeight = Math.Max(1, (int)Math.Ceiling(viewport.Y));
@@ -663,7 +1253,7 @@ namespace NeeView
                 || _lastColorSpaceApplyResult == ColorSpaceApplyResult.HdrScRgb;
         }
 
-        private bool TryRenderWithShader(ID3D11Texture2D backBuffer, Int32Rect? sourceRect, int sourceWidth, int sourceHeight, int presentWidth, int presentHeight)
+        private bool TryRenderWithShader(ID3D11Texture2D backBuffer, Int32Rect? sourceRect, int sourceWidth, int sourceHeight, PresentationGeometry geometry)
         {
             if (_context is null || _device is null || _sourceShaderResourceView is null || _vertexShader is null || _pixelShader is null || _pixelConstantBuffer is null || _samplerState is null)
             {
@@ -691,41 +1281,40 @@ namespace NeeView
 
                 _context.OMSetRenderTargets(rtv, null);
 
-                var sampledWidth = sourceRect?.Width ?? sourceWidth;
-                var sampledHeight = sourceRect?.Height ?? sourceHeight;
-                var viewportX = 0.0f;
-                var viewportY = 0.0f;
-                var viewportWidth = (float)presentWidth;
-                var viewportHeight = (float)presentHeight;
+                // バッファは子ウィンドウより大きいことがあり、左上の子ウィンドウ分だけを使う。
+                var viewportWidth = Math.Max(1, geometry.Window.Width);
+                var viewportHeight = Math.Max(1, geometry.Window.Height);
 
-                if (sampledWidth > 0 && sampledHeight > 0 && presentWidth > 0 && presentHeight > 0)
+                // 子ウィンドウ内の位置 (0〜1) から、画像内の位置 (0〜1) への対応を求める。
+                // 画像の角の座標から逆算するので、回転や反転があっても正しく描ける。
+                // 極端にズームしても、頂点座標が大きくならず精度が落ちにくい。
+                var mapOrigin = new Vector4(-1.0f, -1.0f, 0.0f, 0.0f);
+                var mapAxisY = Vector4.Zero;
+                if (!geometry.IsWindowEmpty)
                 {
-                    var sampledAspect = sampledWidth / (double)sampledHeight;
-                    var outputAspect = presentWidth / (double)presentHeight;
-
-                    if (Math.Abs(sampledAspect - outputAspect) > 0.0001)
+                    var axisX = geometry.TopRight - geometry.TopLeft;
+                    var axisY = geometry.BottomLeft - geometry.TopLeft;
+                    var det = axisX.X * axisY.Y - axisX.Y * axisY.X;
+                    if (Math.Abs(det) > 1e-9)
                     {
-                        if (sampledAspect > outputAspect)
-                        {
-                            viewportHeight = (float)(presentWidth / sampledAspect);
-                            viewportY = (presentHeight - viewportHeight) * 0.5f;
-                        }
-                        else
-                        {
-                            viewportWidth = (float)(presentHeight * sampledAspect);
-                            viewportX = (presentWidth - viewportWidth) * 0.5f;
-                        }
-
-                        Trace.WriteLine(
-                            $"HDRCHK: fit-viewport request={_currentRequestId}, sampled={sampledWidth}x{sampledHeight}, output={presentWidth}x{presentHeight}, " +
-                            $"viewport={viewportWidth:F2}x{viewportHeight:F2}@({viewportX:F2},{viewportY:F2})");
+                        var tlx = geometry.TopLeft.X;
+                        var tly = geometry.TopLeft.Y;
+                        var s0 = (axisY.Y * -tlx - axisY.X * -tly) / det;
+                        var t0 = (-axisX.Y * -tlx + axisX.X * -tly) / det;
+                        var dsdx = viewportWidth * axisY.Y / det;
+                        var dtdx = viewportWidth * -axisX.Y / det;
+                        var dsdy = viewportHeight * -axisY.X / det;
+                        var dtdy = viewportHeight * axisX.X / det;
+                        mapOrigin = new Vector4((float)s0, (float)t0, (float)dsdx, (float)dtdx);
+                        mapAxisY = new Vector4((float)dsdy, (float)dtdy, 0.0f, 0.0f);
                     }
+
+                    _lastRenderedViewportWidth = (float)axisX.Length;
+                    _lastRenderedViewportHeight = (float)axisY.Length;
                 }
 
                 _context.ClearRenderTargetView(rtv, new Color4(0f, 0f, 0f, 0f));
-                _context.RSSetViewports(new[] { new Viewport(viewportX, viewportY, viewportWidth, viewportHeight, 0.0f, 1.0f) });
-                _lastRenderedViewportWidth = viewportWidth;
-                _lastRenderedViewportHeight = viewportHeight;
+                _context.RSSetViewports(new[] { new Viewport(0.0f, 0.0f, viewportWidth, viewportHeight, 0.0f, 1.0f) });
                 _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
 
                 _context.VSSetShader(_vertexShader);
@@ -734,6 +1323,8 @@ namespace NeeView
                 var constants = new PixelShaderConstants()
                 {
                     UvRect = new Vector4(u0, v0, u1, v1),
+                    MapOrigin = mapOrigin,
+                    MapAxisY = mapAxisY,
                     OutputParams = new Vector4(
                         _useHdr10Output ? 1.0f : 0.0f,
                         _paperWhiteNits,
@@ -834,6 +1425,8 @@ PS_INPUT main(uint vertexId : SV_VertexID)
     return output;
 }";
 
+            // シェーダーのソースには ASCII 以外の文字を入れない。
+            // 日本語のコメントがあるとコンパイラに渡る長さがずれ、ソースの末尾が切れてコンパイルに失敗する。
             const string pixelShaderSource = @"
 Texture2D inputTexture : register(t0);
 Texture2D gainTexture : register(t1);
@@ -841,6 +1434,8 @@ SamplerState inputSampler : register(s0);
 cbuffer PixelConstants : register(b0)
 {
     float4 uvRect;
+    float4 mapOrigin;
+    float4 mapAxisY;
     float4 outputParams;
     float4 gainParams0;
     float4 gainParams1;
@@ -878,7 +1473,14 @@ float3 LinearNitsToPq(float3 nits)
 
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
-    float2 sampleUv = lerp(uvRect.xy, uvRect.zw, uv);
+    // uv: position in the child window. Map it to the image and paint black outside.
+    float2 st = mapOrigin.xy + uv.x * mapOrigin.zw + uv.y * mapAxisY.xy;
+    if (st.x < 0.0 || st.x > 1.0 || st.y < 0.0 || st.y > 1.0)
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    float2 sampleUv = lerp(uvRect.xy, uvRect.zw, st);
     float4 sampled = inputTexture.Sample(inputSampler, sampleUv);
     float3 linear709 = max(sampled.rgb, 0.0);
 
@@ -1229,11 +1831,17 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             }
         }
 
-        private void EnsureSwapChain(int width, int height)
+        /// <summary>
+        /// スワップチェーンを用意する。
+        /// バッファは子ウィンドウの左上に合わせて表示され、拡大縮小はされない (Scaling.None)。
+        /// そのためバッファは子ウィンドウ以上の大きさがあればよく、足りないときだけ大きくする。
+        /// 大きくするときは切り抜き範囲の大きさまで一度に広げ、ズーム中に何度も作り直さないようにする。
+        /// </summary>
+        private void EnsureSwapChain(int width, int height, int growWidth, int growHeight)
         {
-            if (_source is null || _device is null)
+            if (_hwnd == IntPtr.Zero || _device is null)
             {
-                Trace.WriteLine($"HDRDBG: EnsureSwapChain skipped sourceNull={_source is null}, deviceNull={_device is null}");
+                Trace.WriteLine($"HDRDBG: EnsureSwapChain skipped hwndNull={_hwnd == IntPtr.Zero}, deviceNull={_device is null}");
                 return;
             }
 
@@ -1244,7 +1852,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 var desc = _swapChain.Description1;
                 if (desc.Format == desiredFormat)
                 {
-                    if (desc.Width == (uint)width && desc.Height == (uint)height)
+                    if (desc.Width >= (uint)width && desc.Height >= (uint)height)
                     {
                         if (_swapChainHdrPreference != _preferHdrPresentation)
                         {
@@ -1264,6 +1872,11 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                             _swapChainHdrPreference = _preferHdrPresentation;
                         }
 
+                        return;
+                    }
+
+                    if (TryGrowSwapChain(_swapChain, desc, width, height, growWidth, growHeight))
+                    {
                         return;
                     }
                 }
@@ -1286,13 +1899,13 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 SampleDescription = new SampleDescription(1, 0),
                 BufferUsage = Usage.RenderTargetOutput,
                 BufferCount = 2,
-                Scaling = Scaling.Stretch,
+                Scaling = Scaling.None,
                 SwapEffect = SwapEffect.FlipDiscard,
                 AlphaMode = AlphaMode.Ignore,
                 Flags = SwapChainFlags.None,
             };
 
-            _swapChain = factory.CreateSwapChainForHwnd(_device, _source.Handle, swapChainDesc);
+            _swapChain = factory.CreateSwapChainForHwnd(_device, _hwnd, swapChainDesc);
             Trace.WriteLine($"HDR: SwapChain created. format={desiredFormat}, size={width}x{height}");
 
             var colorSpaceResult = TrySetColorSpace(_swapChain);
@@ -1308,7 +1921,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 _swapChain = null;
 
                 swapChainDesc.Format = Format.R16G16B16A16_Float;
-                _swapChain = factory.CreateSwapChainForHwnd(_device, _source.Handle, swapChainDesc);
+                _swapChain = factory.CreateSwapChainForHwnd(_device, _hwnd, swapChainDesc);
                 Trace.WriteLine($"HDR: SwapChain recreated. format={swapChainDesc.Format}, size={width}x{height}");
 
                 var retryResult = TrySetColorSpace(_swapChain);
@@ -1317,6 +1930,33 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 Trace.WriteLine($"HDR: SwapChain fallback result={retryResult}");
 
             }
+        }
+
+        private bool TryGrowSwapChain(IDXGISwapChain1 swapChain, SwapChainDescription1 desc, int width, int height, int growWidth, int growHeight)
+        {
+            if (_context is null)
+            {
+                return false;
+            }
+
+            var newWidth = Math.Min(MaxSwapChainDimension, Math.Max(width, Math.Max((int)desc.Width, growWidth)));
+            var newHeight = Math.Min(MaxSwapChainDimension, Math.Max(height, Math.Max((int)desc.Height, growHeight)));
+
+            // ResizeBuffers の前に、バッファへの参照をすべて外しておく。
+            _context.ClearState();
+            _context.Flush();
+
+            var result = swapChain.ResizeBuffers(0, (uint)newWidth, (uint)newHeight, Format.Unknown, SwapChainFlags.None);
+            if (result.Failure)
+            {
+                Trace.WriteLine($"HDR: SwapChain resize failed. {desc.Width}x{desc.Height} -> {newWidth}x{newHeight}, result={result}");
+                return false;
+            }
+
+            Trace.WriteLine($"HDR: SwapChain resized. {desc.Width}x{desc.Height} -> {newWidth}x{newHeight}");
+            _lastColorSpaceApplyResult = TrySetColorSpace(swapChain);
+            _swapChainHdrPreference = _preferHdrPresentation;
+            return true;
         }
 
         private bool ShouldRetryHdrColorSpace()
@@ -1641,6 +2281,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             }
 
             _disposed = true;
+            StopGeometryTracking();
+            UnwatchAncestorTransforms();
             ReleaseDevice();
             base.Dispose(disposing);
         }

@@ -17,6 +17,85 @@
 - 解決後ログでは `HDR transition committed reason=ready=1`、`aspect-mismatch-warning=0` を確認。
 - ReadyForDisplay 未発火が独立した問題として再発する可能性は排除できていないが、現時点では症状なし。
 
+## 直近で実施済みの変更（2026-12-02）: HDR 子ウィンドウの作り直し（未実機確認）
+
+### 問題
+- ズーム時に直前のズーム・パン位置に黒い領域が残る（拡大率が大きいときのみ）。
+- 極端なズームで `UCEERR_RENDERTHREADFAILURE`（`HwndTarget.UpdateWindowPos` から）で落ちる。
+- HDR 画像の上でクリック・ホイールが効かない。
+- ズームすると画像がタイトルバーの上まで広がる。
+
+### 原因の見立て
+子ウィンドウを `HwndSource`（WPF の描画先）として作り、ズーム後の画像の大きさまで `SetWindowPos` で広げていた。
+- 子ウィンドウは WPF の切り抜きを受けないので、ビューの外にはみ出す。
+- 子ウィンドウがマウスを受け取り、WPF 側に届かない。
+- `HwndSource` は同じウィンドウに WPF 自身の描画面を持つため、巨大化すると描画スレッドが失敗する。黒い領域もこの描画面か、移動後に親側が描き直されないことによるものと推測（未確認）。
+
+### 修正内容（`HdrSwapChainHost.cs` 中心）
+1. 子ウィンドウを `CreateWindowEx` の素の Win32 ウィンドウに変更。`WS_DISABLED` と `WM_NCHITTEST` → `HTTRANSPARENT` でマウスを親に通す。ホストは `Focusable=false` / `IsHitTestVisible=false`。
+2. 子ウィンドウの位置は `TryComputePresentationGeometry()` で計算する。画像の4隅を親クライアントのデバイスピクセルに変換し、祖先の切り抜き（`VisualTreeHelper.GetClip` / `ClipToBounds`）と親クライアント領域で切り抜いた、見えている部分だけにする。`OnWindowPositionChanged` では base を呼ばない。
+3. 子ウィンドウが動いたら、元の位置を親ウィンドウに `InvalidateRect` して描き直してもらう。
+4. ズーム・パン・回転はシェーダーで描く。子ウィンドウ内の位置から画像内の位置への対応（`MapOrigin` / `MapAxisY`）を CPU 側で求め、画像の外は黒にする。
+5. スワップチェーンは `Scaling.None` にして、子ウィンドウより小さいときだけ `ResizeBuffers` で切り抜き範囲の大きさまで広げる。
+6. 位置の追いかけは、祖先の `RenderTransform.Changed` と `NotifyRenderTransformChanged()` を受けて `CompositionTarget.Rendering` で行い、8 フレーム変化がなければ止める（アニメーション中のズーム・スクロールにも追従するため）。
+7. 表示準備の判定（`FramePresented` の出力サイズ）には、従来どおりズームを含まないレイアウト上の大きさを渡す。
+
+### 追加修正（同日）
+- ピクセルシェーダーのソースに日本語のコメントを入れたところ、コンパイラに渡る長さがずれて `X3000: unexpected end of file` になり、シェーダーなしの経路（SDR 表示）に落ちていた。シェーダーのソースは ASCII だけにする。
+- 画像5枚目以降の表示位置が原点で固定される不具合（HDR オフでも発生）を修正。
+  - 原因: このフォークでは `PageFrameContainerFactory.Update` が別ページでも `PageFrameContent` を使い回す（upstream は `IsMatch` のときだけ再利用）。一方、`PageFrameTransformAccessor._source` は最初のページのキーに固定されたままだった。開始時の配置（`ScrollContentToOrigin`）は新しいページのキーに書き込むので表示に反映されず、`ResetPerSlotTransform` で (0,0) にされた古いキーの位置が使われていた。
+  - 修正: `PageFrameTransformAccessor.SetSourceKey()` を追加し、`PageFrameContent.SetSource` で新しいページのキーに付け替える。付け替え中は `DetachTransform()` で購読を外す（`UpdateTransform()` でつなぎ直す）。
+  - `Activity_IsSelectedChanged` の `ResetPerSlotTransform` はそのまま残している。キーの付け替えで不要になった可能性があるが未検証。
+- 黒い領域とタイトルバーへのはみ出しが残っていた件を修正。
+  - 原因: `HwndHost.WndProc` が `WM_WINDOWPOSCHANGING` で、子ウィンドウの位置と大きさを `CalculateAssignedRC()`（レイアウト矩形を RenderTransform 込みで変換した外接矩形、切り抜きなし）に強制的に書き換えていた。こちらの `SetWindowPos` は効いておらず、切り抜いた範囲を前提に左上合わせで描いた内容が、切り抜き前の大きさのウィンドウに表示されていた。その結果、絵がずれて残りが黒くなり、ズームの中心も見た目とずれていた。ログの `ApplyWindowRect` は要求した値で、実際の位置ではない点に注意。
+  - 修正: `WndProc` を上書きし、`WM_WINDOWPOSCHANGING` では base を呼ばずに `_appliedWindowRect` を入れる（未決定なら 0x0）。`_appliedWindowRect` は `SetWindowPos` の前に更新する。
+
+### 既知の制限
+- 回転時、子ウィンドウは画像を囲む矩形になるので、四隅の画像の外は黒になる。
+- ビューの上に重なって表示される WPF の要素（自動で隠れるメニューなど）は、子ウィンドウの下に隠れる。
+- シェーダーが使えないときの copy-fallback は拡大縮小しない。
+
+## 直近で実施済みの変更（2026-12-01）: HDR ズーム・パン修正
+
+### 問題
+WPF の HwndHost の HWND は祖先の RenderTransform（ズーム・パン）に追従しない。
+`OnWindowPositionChanged` はレイアウト変化（ウィンドウリサイズ等）では呼ばれるが、RenderTransform 変化では呼ばれない。
+そのため HDR 画像のズーム・パンが HWND に反映されず、表示が元の位置・サイズに固定されていた。
+また `OnWindowPositionChanged` でのプレゼントが UI スレッドをブロックして、ウィンドウを閉じてもアプリが終了しない症状があった。
+
+### 修正内容（5ファイル）
+1. **`HdrSwapChainHost.cs`**
+   - `BuildWindowCore` で `_parentHwnd = hwndParent.Handle` を保存。
+   - `OnWindowPositionChanged` を `UpdateHwndFromVisualTransform()` を呼ぶだけにシンプル化。
+   - `UpdateHwndFromVisualTransform()` を新規追加：`PointToScreen` → Win32 `ScreenToClient` → `SetWindowPos` で HWND を視覚サイズ・位置に再配置。サイズが変わった場合は `BeginInvoke` で非同期にプレゼントを予約（`IsLoaded` チェックで閉じるバグも修正）。
+   - Win32 P/Invoke は CsWin32 (`Windows.Win32.Foundation`) を使わず `DllImport` で直書き（`_wpftmp.csproj` ビルドエラー回避のため）。
+2. **`HdrSwapChainImageContentControl.cs`** — `NotifyRenderTransformChanged()` を追加（`_host.UpdateHwndFromVisualTransform()` を呼ぶ）。
+3. **`ImageViewContentStrategy.cs`** — `NotifyRenderTransformChanged()` を追加（HDR コントロールのみ転送）。
+4. **`ViewContent.cs`** — `NotifyRenderTransformChanged()` を追加（strategy が Image 系のときのみ転送）。
+5. **`PageFrameContent.cs`** — `ViewTransform_TransformChanged`（Scale/Angle/Point すべて）と `ViewBaseScaleTransform_ScaleChanged` に `NotifyRenderTransformChanged` 呼び出しを追加。
+
+### ビルドの注意
+フル依存ビルドで SevenZip が `netstandard2.0` ターゲットのエラーを出すことがある（キャッシュがあれば通過する）。
+NeeView 本体だけビルドする場合は以下を使う。
+```
+dotnet build NeeView/NeeView.csproj -c Debug -p:Platform=x64 -p:BuildProjectReferences=false
+```
+
+## 直近で実施済みの変更（2026-12-01 追記）: ページ切替時ズーム・パンリセット
+
+### 問題
+コンテナ（`PageFrameContent`）は4つが使い回されて、画像 1→5→9 / 2→6→10 / 3→7→11 / 4→8→12 と循環する。
+コンテナに紐づく `PageFrameTransformAccessor._source` にズーム・パン値が保持されるため、次のページ切替後も前ページの値が残っていた。
+
+### 修正内容（2ファイル）
+1. **`PageFrameTransformAccessor.cs`** — `ResetPerSlotTransform()` を新規追加。
+   - `_source.SetPoint(0, 0)` で per-slot パンをリセット。
+   - `_scaleSource == _source`（`IsScaleLocked=false`、スケールが per-slot）のときのみ `_source.SetScale(1.0)` でリセット。
+   - `IsScaleLocked=true` のときスケールは `_share`（全コンテナ共有）なので触れない。
+2. **`PageFrameContent.cs`** — リセットのトリガを2か所に追加。
+   - `SetSource` の `pageRangeChanged` 検知: コンテナが別ページにリサイクルされたときのリセット（`CreateElementScale()` より前）。
+   - `Activity_IsSelectedChanged` ハンドラ: `_activity.IsSelected` が `false` になった（ページ切替で表示対象から外れた）タイミングでリセット。これにより、コンテナが同じページのまま選択解除→再選択されたときもズーム・パンがデフォルトに戻る。
+
 ## 直近で実施済みの変更（2026-11-30）
 1. `ViewContent` のHDR旧フレーム維持条件を設定値依存から実スクロール状態依存へ変更。
 	- `_context.IsReadyToPageMove` -> `_context.ViewScrollContext.IsScrolling()`
@@ -35,16 +114,17 @@
 以下をそのまま次エージェントへ渡すこと。
 
 1. [HDR_DEBUG_HANDOFF_2026-11-30.md](HDR_DEBUG_HANDOFF_2026-11-30.md) を最初に読む。
-2. 高速 HDR+SDR 混在ナビゲーションを再現後、以下を実行して最新ログを再抽出する。
+2. 2026-12-01 のズーム・パン修正（上記）は実装済み。動作確認は実機で行うこと。
+3. 高速 HDR+SDR 混在ナビゲーションを再現後、以下を実行して最新ログを再抽出する。
 	- `./tools/HdrDiag/Extract-HdrTimeline.ps1 | Tee-Object -FilePath artifacts/hdrdiag/_latest_extract_repro_agent_followup.txt`
-3. 抽出サマリで以下を確認する。
+4. 抽出サマリで以下を確認する。
 	- `HDR transition committed reason=ready` が増えているか（HDRGEN 世代が正常に流れているか）
 	- `Suppress swapchain continuation for non-ready HDR source` の件数と時系列
 	- `aspect-mismatch-warning` が出ていないか
-4. 次の実装優先順（P1）に従う。
+5. 次の実装優先順（P1）に従う。
 	- 「ベース先出し経路の抑制」→「Host/Fallback可視連続性改善」の順を守る。
-5. watchdog強制コミットは禁止（forcedCommit=false方針を維持）。
-6. 修正後は `dotnet build NeeView/NeeView.csproj -c Debug -nologo -v minimal` でビルド確認する。
+6. watchdog強制コミットは禁止（forcedCommit=false方針を維持）。
+7. ビルド確認は `dotnet build NeeView/NeeView.csproj -c Debug -p:Platform=x64 -p:BuildProjectReferences=false` を使う。
 
 ## 目的
 HDR切替で発生する黒ベタ、旧フレームちらつき、輝度ちらつきを抑止し、品質優先で表示一貫性を確保する。

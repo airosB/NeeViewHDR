@@ -172,6 +172,12 @@ namespace NeeView
             return new TargetElement(root, root);
         }
 
+        public void NotifyRenderTransformChanged()
+        {
+            // 位置の追いかけはホスト側で毎フレームまとめて行う。
+            _host?.RequestGeometryUpdate();
+        }
+
         public void UpdateImage(BitmapSource bitmapSource, Rect viewbox, bool preferHdrPresentation, string? ultraHdrPayloadKey)
         {
             _bitmapSource = bitmapSource;

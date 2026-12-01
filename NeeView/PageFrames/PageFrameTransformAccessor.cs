@@ -10,7 +10,7 @@ namespace NeeView.PageFrames
     public partial class PageFrameTransformAccessor : IPageFrameTransform, IDisposable, INotifyTransformChanged
     {
         private readonly PageFrameTransformMap _transformMap;
-        private readonly PageFrameTransform _source;
+        private PageFrameTransform _source;
         private readonly PageFrameTransform _share;
 
         private PageFrameTransform _flipSource;
@@ -170,6 +170,39 @@ namespace NeeView.PageFrames
         public void ResetVelocity()
         {
             _pointSource.ResetVelocity();
+        }
+
+        /// <summary>
+        /// 参照するトランスフォームを、指定したページフレームのものに切り替える。
+        /// </summary>
+        /// <remarks>
+        /// PageFrameContent を別のページに使い回すときに呼ぶ。
+        /// 切り替えないと、開始時の配置などで新しいページに設定した位置が表示に反映されない。
+        /// </remarks>
+        public void SetSourceKey(PageFrameTransformKey key)
+        {
+            if (_disposedValue) return;
+
+            var source = _transformMap.ElementAt(key);
+            if (ReferenceEquals(source, _source)) return;
+
+            _source.TransformChanged -= Source_TransformChanged;
+            _source = source;
+            _source.TransformChanged += Source_TransformChanged;
+
+            Update();
+        }
+
+        // ページ切り替わり時に per-slot のトランスフォームだけリセットする。
+        // IsScaleLocked=true のときスケールは共有(_share)なので触れない。
+        public void ResetPerSlotTransform()
+        {
+            if (_disposedValue) return;
+            _source.SetPoint(new Point(0, 0), TimeSpan.Zero, null, null);
+            if (ReferenceEquals(_scaleSource, _source))
+            {
+                _source.SetScale(1.0, TimeSpan.Zero);
+            }
         }
 
 
