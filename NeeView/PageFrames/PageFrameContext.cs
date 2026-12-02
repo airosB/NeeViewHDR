@@ -94,7 +94,9 @@ namespace NeeView.PageFrames
 
         public bool IsLoopPage => !_isMediaBook && PageEndAction == PageEndAction.SeamlessLoop;
         public bool CanPrioritizePageMove => _config.Book.IsPrioritizePageMove && !_slideshow.IsPlaying;
-        public bool IsReadyToPageMove => _config.Book.IsReadyToPageMove && !_config.Book.IsPanorama;
+        // HDR 表示では、次のページの読み込みが終わるまで今の画像を出し続ける方針のため、設定にかかわらず有効として扱う。
+        // 無効のままだと読み込み前に次のコンテナへ切り替わり、読み込み中の画面が見えてしまう。
+        public bool IsReadyToPageMove => (_config.Book.IsReadyToPageMove || _config.Image.Standard.IsHdrDisplayEnabled) && !_config.Book.IsPanorama;
         public bool IsNotifyPageLoop => _config.Book.IsNotifyPageLoop && !_slideshow.IsPlaying;
         public bool IsStaticWidePage => _config.Book.IsStaticWidePage && _bookSetting.PageMode == PageMode.WidePage;
         public WidePageStretch WidePageStretch => _config.Book.WidePageStretch;
@@ -205,6 +207,7 @@ namespace NeeView.PageFrames
         private void ImageStandardIsHdrDisplayEnabledChanged(object? sender, PropertyChangedEventArgs e)
         {
             OnPropertyChanged(nameof(IsHdrDisplayEnabled));
+            OnPropertyChanged(nameof(IsReadyToPageMove));
             UpdatePageChangeType();
         }
 

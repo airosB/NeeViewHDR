@@ -3,6 +3,11 @@
 ## この文書の目的
 この文書は、別セッションのエージェントが [HANDOVER.md](HANDOVER.md) とセットで受け取り、追加ヒアリングなしで実装と検証を開始するための初期条件をまとめる。
 
+## 2026-12-03 追記
+- 最新の状態は [HANDOVER.md](HANDOVER.md) の「2026-12-03」の節を正とする。P0・P1 は完了扱い。
+- 以下の「現状実装の読み順」「ログ計測の埋め込みマップ」の行番号（`#L333` など）は 2026-11-30 時点のもので、`HdrSwapChainHost.cs` はその後大きく変わっている。行番号ではなくログの文字列（`HDRDBG:`、`HDRHOLD:` など）で検索すること。
+- 子ウィンドウの引き継ぎのログは `HDRHOLD:`。デバッグスイッチに `NEEVIEW_HDR_PARENT_KEEP_CLIPCHILDREN`（親ウィンドウの `WS_CLIPCHILDREN` を外さない）が加わった。
+
 ## 2026-11-30 現在の開始順（必須）
 1. [HDR_DEBUG_HANDOFF_2026-11-30.md](HDR_DEBUG_HANDOFF_2026-11-30.md) を最初に読む。
 2. 次に [HANDOVER.md](HANDOVER.md) を読んで方針制約を確認する。

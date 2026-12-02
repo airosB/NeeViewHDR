@@ -27,6 +27,7 @@ param(
         'DeferredPresent retry',
         'DeferredPresent give up',
         'HDRPATH:',
+        'HDRHOLD:',
         'HDRCHK:',
         'fit-viewport',
         'PresentCurrentBitmap done',

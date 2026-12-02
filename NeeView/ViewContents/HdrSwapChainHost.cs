@@ -318,6 +318,27 @@ namespace NeeView
             IsHitTestVisible = false;
             Loaded += HdrSwapChainHost_Loaded;
             Unloaded += HdrSwapChainHost_Unloaded;
+            IsVisibleChanged += HdrSwapChainHost_IsVisibleChanged;
+        }
+
+        private void HdrSwapChainHost_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+        {
+            Trace.WriteLine($"HDRHOLD: visible-changed hwnd=0x{_hwnd.ToInt64():X}, visible={IsVisible}, shown={_hasBeenShown}, latest={ReferenceEquals(_lastShownHost, this)}, held={_isHeld}");
+
+            if (!IsVisible || _disposed)
+            {
+                return;
+            }
+
+            if (_isHeld)
+            {
+                // 残しておいた子ウィンドウのコンテナが、また表示されることになった。
+                // 隠さずにそのまま通常の表示に戻す。
+                ReleaseHeldHost("visible-again");
+                return;
+            }
+
+            NotifyFrameMaybeShown();
         }
 
         protected override HandleRef BuildWindowCore(HandleRef hwndParent)
@@ -344,7 +365,15 @@ namespace NeeView
 
             _hwnd = hwnd;
             _parentHwnd = hwndParent.Handle;
+            if (IsParentClipChildrenDisabled)
+            {
+                DisableParentClipChildren(hwndParent.Handle);
+            }
             _hasPresentedFrame = false;
+            _hasPresentedAnyFrame = false;
+            _hasBeenShown = false;
+            _isAwaitingFirstShow = true;
+            _liveHosts.Add(this);
             InitializeDevice();
             InitializeShaderPipeline();
             Trace.WriteLine($"HDRDBG: BuildWindowCore completed hwnd=0x{_hwnd.ToInt64():X}, shaderAvailable={_isShaderPipelineAvailable}");
@@ -361,7 +390,24 @@ namespace NeeView
         protected override void DestroyWindowCore(HandleRef hwnd)
         {
             Trace.WriteLine($"HDRDBG: DestroyWindowCore hwnd=0x{hwnd.Handle.ToInt64():X}");
+
+            // 表示中の子ウィンドウなら、次の画像が出るまで壊さずに残す。
+            // 実際に壊すのは ReleaseHeldHost() のときになる。
+            if (_isHeld || TryBeginHold("destroy"))
+            {
+                _isFinalReleasePending = true;
+                StopGeometryTracking();
+                Trace.WriteLine($"HDRHOLD: destroy deferred hwnd=0x{hwnd.Handle.ToInt64():X}");
+                return;
+            }
+
+            _liveHosts.Remove(this);
+            if (ReferenceEquals(_lastShownHost, this))
+            {
+                _lastShownHost = null;
+            }
             _hasPresentedFrame = false;
+            _hasPresentedAnyFrame = false;
             _deferredPresentTimer?.Stop();
             _isDeferredPresentQueued = false;
             StopGeometryTracking();
@@ -478,8 +524,366 @@ namespace NeeView
 
         #endregion
 
+        #region 切り替え中の子ウィンドウの引き継ぎ
+
+        // 子ウィンドウが重なっている部分は WPF が描き直さないので、親ウィンドウの描画面には
+        // 子ウィンドウが乗る前に最後に描いた絵（前に表示した SDR 画像など）が残っている。
+        // 前の子ウィンドウを隠してから次の子ウィンドウが最初の絵を出すまでのあいだ、それが見えてしまう。
+        // そこで、隠れようとした子ウィンドウはその位置で最後の絵のまま残し、
+        // 次の子ウィンドウが絵を出してから隠す。
+
+        // 次の子ウィンドウが表示されてから、残した子ウィンドウを隠すまでのフレーム数
+        private const int HoldReleaseDelayFrames = 2;
+
+        // 絵を出す前の子ウィンドウが無い状態がこのフレーム数続いたら隠す（次の画像が SDR のときなど）
+        private const int HoldNoPendingFrames = 4;
+
+        // 残しておく長さの上限
+        private const int HoldMaxFrames = 90;
+
+        private const uint SWP_HIDEWINDOW = 0x0080;
+        private const uint SWP_NOREDRAW = 0x0008;
+        private const int SW_HIDE = 0;
+
+        // 親ウィンドウの WS_CLIPCHILDREN を外し、子ウィンドウの下も WPF に毎回描かせる。
+        // 付いたままだと子ウィンドウの下は描き直されず、子ウィンドウを隠した瞬間に、
+        // 親ウィンドウの描画面に残った古い絵（前に表示した SDR 画像など）が見えてしまう。
+        // 外すと、ほかの子ウィンドウ（動画再生など）の上に WPF が描いてしまうおそれがあるので、
+        // 戻したいときは NEEVIEW_HDR_PARENT_KEEP_CLIPCHILDREN=1 で付けたままにできる。
+        // 一度外したら、HDR 表示をやめても元には戻さない。
+        private static readonly bool IsParentClipChildrenDisabled = !IsSwitchEnabled("NEEVIEW_HDR_PARENT_KEEP_CLIPCHILDREN", "NeeView.HdrParentKeepClipChildren");
+
+        private const int GWL_STYLE = -16;
+        private const long WS_CLIPCHILDREN = 0x02000000;
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+        private static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+        private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+        private static bool IsSwitchEnabled(string environmentVariable, string appContextSwitch)
+        {
+            var env = System.Environment.GetEnvironmentVariable(environmentVariable);
+            if (string.Equals(env, "1", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(env, "true", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return AppContext.TryGetSwitch(appContextSwitch, out var enabled) && enabled;
+        }
+
+        private static void DisableParentClipChildren(IntPtr parentHwnd)
+        {
+            var style = GetWindowLongPtr(parentHwnd, GWL_STYLE).ToInt64();
+            if ((style & WS_CLIPCHILDREN) == 0)
+            {
+                Trace.WriteLine($"HDRHOLD: parent has no WS_CLIPCHILDREN parent=0x{parentHwnd.ToInt64():X}");
+                return;
+            }
+
+            SetWindowLongPtr(parentHwnd, GWL_STYLE, new IntPtr(style & ~WS_CLIPCHILDREN));
+            Trace.WriteLine($"HDRHOLD: parent WS_CLIPCHILDREN removed parent=0x{parentHwnd.ToInt64():X}");
+        }
+
+        private static readonly HashSet<HdrSwapChainHost> _liveHosts = new();
+        private static HdrSwapChainHost? _heldHost;
+
+        // いちばん新しく、絵を出した状態で表示された子ウィンドウ
+        private static HdrSwapChainHost? _lastShownHost;
+        private static bool _isHoldRenderingHooked;
+        private static int _holdFrames;
+        private static int _holdNoPendingFrames;
+        private static int _holdReleaseCountdown;
+        private static string _holdReleaseCountdownReason = "next-shown";
+
+        private bool _isHeld;
+        private bool _isFinalReleasePending;
+        private bool _hasPresentedAnyFrame;
+        private bool _hasBeenShown;
+
+        // 新しい画像を受け取ってから、まだ一度も絵を出した状態で表示されていない
+        private bool _isAwaitingFirstShow;
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetParent(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        /// <summary>
+        /// 表示中の子ウィンドウなら、隠さずに残す状態にする。
+        /// </summary>
+        /// <returns>残す状態になったとき true</returns>
+        private bool TryBeginHold(string reason)
+        {
+            if (_isHeld || _disposed || _hwnd == IntPtr.Zero || _parentHwnd == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            // 一度表示されて絵が見えている子ウィンドウだけを残す。
+            if (!_hasBeenShown || !_hasPresentedAnyFrame || _swapChain is null)
+            {
+                return false;
+            }
+
+            if (_appliedWindowRect is not Int32Rect rect || rect.Width <= 0 || rect.Height <= 0 || !IsWindowVisible(_hwnd))
+            {
+                return false;
+            }
+
+            // あとから表示された子ウィンドウがすでに見えているときも、すぐには隠さない。
+            // Present が終わっても、DWM がその絵を画面に出すのは次の更新になるので、
+            // 同じフレームで隠すと、どちらの子ウィンドウも無い瞬間に親ウィンドウの古い絵が見えてしまう。
+            // このときは決まったフレーム数だけ残して隠す。
+            // 長く残すと、縦横の形が違うときに前の画像が新しい画像の外側にはみ出して見えてしまう。
+            var newerShown = _lastShownHost is HdrSwapChainHost lastShown && !ReferenceEquals(lastShown, this) && lastShown.IsShowingFrame()
+                ? lastShown
+                : null;
+
+            if (_heldHost is not null && !ReferenceEquals(_heldHost, this))
+            {
+                // 同時に残すのは 1 つだけにする。新しく隠れるほうが直前まで見えていた絵になる。
+                _heldHost.ReleaseHeldHost("replaced");
+            }
+
+            _isHeld = true;
+            _heldHost = this;
+            _holdFrames = 0;
+            _holdNoPendingFrames = 0;
+            _holdReleaseCountdown = 0;
+            StopGeometryTracking();
+            Trace.WriteLine($"HDRHOLD: begin reason={reason}, hwnd=0x{_hwnd.ToInt64():X}, rect=({rect.X},{rect.Y},{rect.Width}x{rect.Height}), newerShown={newerShown is not null}");
+
+            if (newerShown is not null)
+            {
+                // 新しい子ウィンドウを上に出してから、決まったフレーム数のあとで隠す。
+                SetWindowPos(newerShown._hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+                _holdReleaseCountdown = HoldReleaseDelayFrames;
+                _holdReleaseCountdownReason = "overlap";
+            }
+
+            if (!_isHoldRenderingHooked)
+            {
+                CompositionTarget.Rendering += OnHoldRendering;
+                _isHoldRenderingHooked = true;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// 子ウィンドウが絵を出した状態で表示されたかを確認し、残している子ウィンドウに知らせる。
+        /// </summary>
+        private void NotifyFrameMaybeShown()
+        {
+            if (_disposed || _isHeld || _hwnd == IntPtr.Zero || !IsVisible || !_hasPresentedAnyFrame)
+            {
+                return;
+            }
+
+            if (_appliedWindowRect is not Int32Rect rect || rect.Width <= 0 || rect.Height <= 0)
+            {
+                return;
+            }
+
+            _hasBeenShown = true;
+            _isAwaitingFirstShow = false;
+            _lastShownHost = this;
+
+            if (_heldHost is null || ReferenceEquals(_heldHost, this))
+            {
+                return;
+            }
+
+            if (_holdReleaseCountdown <= 0)
+            {
+                // 残している子ウィンドウより下にあると隠れてしまうので、いちばん上に出す。
+                SetWindowPos(_hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+
+                // ShowWindowAsync による表示が反映されるのを待ってから隠す。
+                _holdReleaseCountdown = HoldReleaseDelayFrames;
+                _holdReleaseCountdownReason = "next-shown";
+                Trace.WriteLine($"HDRHOLD: next shown hwnd=0x{_hwnd.ToInt64():X}, held=0x{_heldHost._hwnd.ToInt64():X}, frames={_holdFrames}");
+            }
+        }
+
+        /// <summary>
+        /// 絵を出した状態で、画面に見えているか。
+        /// </summary>
+        private bool IsShowingFrame()
+        {
+            return !_disposed
+                && !_isHeld
+                && _hwnd != IntPtr.Zero
+                && _hasBeenShown
+                && IsVisible
+                && _appliedWindowRect is Int32Rect rect && rect.Width > 0 && rect.Height > 0
+                && IsWindowVisible(_hwnd);
+        }
+
+        /// <summary>
+        /// 絵を出す前の子ウィンドウがあるか。あるあいだは、残している子ウィンドウを隠さずに待つ。
+        /// </summary>
+        private static bool HasPendingHost()
+        {
+            foreach (var host in _liveHosts)
+            {
+                if (host._isHeld || host._disposed || host._hwnd == IntPtr.Zero || !host._isAwaitingFirstShow || !host.IsLoaded)
+                {
+                    continue;
+                }
+
+                // ホスト自身は準備ができるまで Hidden なので、その親が見えているかで判断する。
+                // 隠れたコンテナの中のホストは数えない。
+                if (VisualTreeHelper.GetParent(host) is UIElement parent && parent.IsVisible)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static void OnHoldRendering(object? sender, EventArgs e)
+        {
+            var held = _heldHost;
+            if (held is null)
+            {
+                CompositionTarget.Rendering -= OnHoldRendering;
+                _isHoldRenderingHooked = false;
+                return;
+            }
+
+            _holdFrames++;
+
+            // HwndHost が別の親（待避用のウィンドウ）に移したときは、もう画面に出ていない。
+            if (held._hwnd == IntPtr.Zero || GetParent(held._hwnd) != held._parentHwnd)
+            {
+                held.ReleaseHeldHost("reparented");
+                return;
+            }
+
+            if (_holdReleaseCountdown > 0)
+            {
+                _holdReleaseCountdown--;
+                if (_holdReleaseCountdown == 0)
+                {
+                    held.ReleaseHeldHost(_holdReleaseCountdownReason);
+                }
+                return;
+            }
+
+            if (_holdFrames >= HoldMaxFrames)
+            {
+                held.ReleaseHeldHost("timeout");
+                return;
+            }
+
+            if (HasPendingHost())
+            {
+                _holdNoPendingFrames = 0;
+                return;
+            }
+
+            _holdNoPendingFrames++;
+            if (_holdNoPendingFrames >= HoldNoPendingFrames)
+            {
+                held.ReleaseHeldHost("no-pending");
+            }
+        }
+
+        /// <summary>
+        /// 残していた子ウィンドウを、本来の状態（隠す、位置を合わせ直す、または壊す）に戻す。
+        /// </summary>
+        private void ReleaseHeldHost(string reason)
+        {
+            if (!_isHeld)
+            {
+                return;
+            }
+
+            _isHeld = false;
+            if (ReferenceEquals(_heldHost, this))
+            {
+                _heldHost = null;
+                _holdReleaseCountdown = 0;
+            }
+
+            // 隠したあとに、また残す状態に入らないようにする。次に表示されたら残せるようになる。
+            _hasBeenShown = false;
+
+            var heldRect = _appliedWindowRect;
+            var hwnd = _hwnd;
+            Trace.WriteLine($"HDRHOLD: release reason={reason}, hwnd=0x{hwnd.ToInt64():X}, frames={_holdFrames}, finalRelease={_isFinalReleasePending}");
+
+            if (_isFinalReleasePending)
+            {
+                _isFinalReleasePending = false;
+                _liveHosts.Remove(this);
+                if (ReferenceEquals(_lastShownHost, this))
+                {
+                    _lastShownHost = null;
+                }
+                _hwnd = IntPtr.Zero;
+                _geometry = null;
+                _appliedWindowRect = null;
+                _hasPresentedFrame = false;
+                _hasPresentedAnyFrame = false;
+                ReleaseDevice();
+                if (hwnd != IntPtr.Zero)
+                {
+                    DestroyWindow(hwnd);
+                }
+            }
+            else if (hwnd != IntPtr.Zero)
+            {
+                if (!IsVisible)
+                {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                else
+                {
+                    // 位置を計算し直して、必要なら描き直してもらう。見えない位置なら 0x0 になる。
+                    _geometry = null;
+                    if (!UpdatePresentationGeometry())
+                    {
+                        ApplyWindowRect(PresentationGeometry.CreateEmpty(0, 0));
+                    }
+                    RequestGeometryUpdate();
+                }
+            }
+
+            // 子ウィンドウがどいた部分を、親ウィンドウに描き直してもらう。
+            if (heldRect is Int32Rect rect && rect.Width > 0 && rect.Height > 0 && _parentHwnd != IntPtr.Zero)
+            {
+                var invalid = new Win32Rect()
+                {
+                    left = rect.X,
+                    top = rect.Y,
+                    right = rect.X + rect.Width,
+                    bottom = rect.Y + rect.Height,
+                };
+                InvalidateRect(_parentHwnd, ref invalid, false);
+            }
+        }
+
+        #endregion
+
         public long PresentBitmap(BitmapSource bitmap, Int32Rect? sourceRect = null, bool preferHdrPresentation = true, string? ultraHdrPayloadKey = null)
         {
+            if (_isHeld && !_disposed)
+            {
+                // 残しておいた子ウィンドウに別の画像が来たときは、引き継ぎをやめて通常の表示に戻す。
+                ReleaseHeldHost("new-request");
+            }
+
+            _isAwaitingFirstShow = true;
             _currentBitmap = bitmap;
             _currentSourceRect = sourceRect;
             _preferHdrPresentation = preferHdrPresentation;
@@ -715,7 +1119,7 @@ namespace NeeView
         /// <returns>表示位置が変わったとき true</returns>
         private bool UpdatePresentationGeometry()
         {
-            if (_disposed || _hwnd == IntPtr.Zero)
+            if (_disposed || _hwnd == IntPtr.Zero || _isHeld)
             {
                 return false;
             }
@@ -918,13 +1322,24 @@ namespace NeeView
                 return;
             }
 
+            if (_isHeld)
+            {
+                return;
+            }
+
             var rect = geometry.Window;
             if (_appliedWindowRect is Int32Rect applied && applied == rect)
             {
                 return;
             }
 
-            Trace.WriteLine($"HDRDBG: ApplyWindowRect pos=({rect.X},{rect.Y}) size={rect.Width}x{rect.Height}");
+            // 見えなくなる方向の変化なら、次の画像が出るまでいまの位置で残しておく。
+            if (geometry.IsWindowEmpty && TryBeginHold("empty-rect"))
+            {
+                return;
+            }
+
+            Trace.WriteLine($"HDRDBG: ApplyWindowRect pos=({rect.X},{rect.Y}) size={rect.Width}x{rect.Height}, hwnd=0x{_hwnd.ToInt64():X}, shown={_hasBeenShown}, latest={ReferenceEquals(_lastShownHost, this)}");
             var previousRect = _appliedWindowRect;
 
             // WndProc の WM_WINDOWPOSCHANGING でこの値を使うので、SetWindowPos より先に更新する。
@@ -971,6 +1386,24 @@ namespace NeeView
                 // まだ位置が決まっていないときは 0x0 にして、何も見えないようにする。
                 var rect = _appliedWindowRect ?? new Int32Rect(0, 0, 0, 0);
                 var windowPos = Marshal.PtrToStructure<WINDOWPOS>(lParam);
+
+                // コンテナが隠れると、HwndHost は子ウィンドウも隠そうとする。
+                // 表示中なら隠さずに残し、次の画像が出てから隠す。
+                if ((windowPos.flags & SWP_HIDEWINDOW) != 0)
+                {
+                    if (!_isHeld && !_disposed && IsVisible)
+                    {
+                        // HwndHost の ShowWindowAsync は後から届くので、作った直後の Hidden のときの要求が
+                        // 表示されたあとに届くことがある。いまは見えているはずなので、古い要求として無視する。
+                        windowPos.flags &= ~SWP_HIDEWINDOW;
+                        Trace.WriteLine($"HDRHOLD: stale hide ignored hwnd=0x{hwnd.ToInt64():X}");
+                    }
+                    else if (_isHeld || TryBeginHold("hide"))
+                    {
+                        windowPos.flags &= ~SWP_HIDEWINDOW;
+                    }
+                }
+
                 windowPos.x = rect.X;
                 windowPos.y = rect.Y;
                 windowPos.cx = Math.Max(0, rect.Width);
@@ -999,6 +1432,12 @@ namespace NeeView
                     return;
                 }
 
+                if (_isHeld)
+                {
+                    // 残しているあいだは、最後に出した絵をそのまま見せておく。
+                    return;
+                }
+
                 if (bitmap.PixelWidth <= 0 || bitmap.PixelHeight <= 0)
                 {
                     return;
@@ -1018,7 +1457,23 @@ namespace NeeView
                 var geometry = TryComputePresentationGeometry(out var computed)
                     ? computed
                     : PresentationGeometry.CreateEmpty(presentWidth, presentHeight);
+
+                // 見えなくなるときは、描き直す前に止める。描き直すとスワップチェーンの中身が変わってしまう。
+                if (geometry.IsWindowEmpty && TryBeginHold("empty-rect"))
+                {
+                    return;
+                }
+
                 _geometry = geometry;
+
+                // 一度絵を出した子ウィンドウが見えない位置に移るときは、描き直さずにウィンドウを 0x0 にするだけにする。
+                // 描き直して Present すると、0x0 になる前の一瞬その絵が出てしまうことがある。
+                // まだ絵を出していない子ウィンドウは、表示準備の判定のために従来どおり描く。
+                if (geometry.IsWindowEmpty && _hasPresentedAnyFrame)
+                {
+                    ApplyWindowRect(geometry);
+                    return;
+                }
 
                 EnsureSwapChain(Math.Max(1, geometry.Window.Width), Math.Max(1, geometry.Window.Height), geometry.ClipWidth, geometry.ClipHeight);
                 if (_swapChain is null)
@@ -1060,8 +1515,13 @@ namespace NeeView
                 LogRenderPathTransition(renderPath, outputWidth, outputHeight, sourceRect);
                 LogAspectDiagnostics(bitmap, sourceRect, outputWidth, outputHeight);
 
-                _swapChain.Present((uint)syncInterval, PresentFlags.None);
+                // ウィンドウを先に正しい大きさにしてから Present する。
+                // 先に Present すると、その絵は動かす前の大きさ（最初は 0x0）のウィンドウに向けたものになり、
+                // 大きくなったウィンドウには次の Present まで中身が無く、黒く見えてしまう。
                 ApplyWindowRect(geometry);
+                _swapChain.Present((uint)syncInterval, PresentFlags.None);
+                _hasPresentedAnyFrame = true;
+                NotifyFrameMaybeShown();
                 _deferredPresentRetryCount = 0;
                 _isDeferredPresentQueued = false;
                 _deferredPresentTimer?.Stop();
@@ -2280,10 +2740,22 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 return;
             }
 
+            // 表示中なら、次の画像が出るまでスワップチェーンを残す。
+            // 解放は ReleaseHeldHost() でまとめて行う。
+            var isHeld = _isHeld || TryBeginHold("dispose");
+
             _disposed = true;
             StopGeometryTracking();
             UnwatchAncestorTransforms();
-            ReleaseDevice();
+            if (isHeld)
+            {
+                _isFinalReleasePending = true;
+            }
+            else
+            {
+                _liveHosts.Remove(this);
+                ReleaseDevice();
+            }
             base.Dispose(disposing);
         }
     }

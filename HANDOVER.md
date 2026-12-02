@@ -4,6 +4,69 @@
 - 実装開始前の初期条件、ログ運用、再現手順、最初の着手順: [HANDOVER_BOOTSTRAP.md](HANDOVER_BOOTSTRAP.md)
 - 2026-11-30時点の即時引き継ぎパック（再現状況、ログ読解、作業指示文）: [HDR_DEBUG_HANDOFF_2026-11-30.md](HDR_DEBUG_HANDOFF_2026-11-30.md)
 
+## 直近で実施済みの変更（2026-12-03）: 切り替え時の隙間をなくす（実機確認済み）
+
+### 状態
+- 実機確認済み。HDR→HDR の切り替えで、読み込み中の画面・前に表示した PNG・黒い画面のいずれも見えなくなった（スロー撮影で確認）。
+- 2026-12-02 の子ウィンドウの作り直し、ページ削除まわり（下記）も実機確認済み。
+- `HdrSwapChainHost.cs` と `tools/HdrDiag/Extract-HdrTimeline.ps1` の変更は未コミット（2026-12-03 時点）。
+
+### 1. HDR 表示では「表示準備ができてからページを移動する」を常に有効にする（コミット `4838e6208`）
+- 症状: HDR→HDR の切り替えで、ImgA と ImgB の間にグレーで縦長の読み込み中の画面が見える。
+- 原因: `PageFrameBox.MoveTo` の「次のコンテナの読み込みが終わるまで選択を切り替えない」分岐（`HDRDBG: Delay selection switch ...`）は `PageFrameContext.IsReadyToPageMove` が true のときしか通らない。`BookConfig.IsReadyToPageMove` の既定値は false なので、読み込み前に次のコンテナが選ばれ、読み込み中の画面が見えていた。
+  - 縦長なのは、大きさが分かる前のページは `PageContent.UndefinedSize`（初期値 `DefaultSize = 480x640`）で配置されるため。
+- 修正: `PageFrameContext.IsReadyToPageMove` を `(Book.IsReadyToPageMove || Image.Standard.IsHdrDisplayEnabled) && !Book.IsPanorama` にした。HDR 表示の切り替え時にも `IsReadyToPageMove` の変更を通知する。
+- 副作用: HDR 表示中は、読み込みが遅い画像でページ送りが待たされる（方針どおり）。読み込み中の画面にファイル名と進捗表示が出なくなる（`showProgress = !IsReadyToPageMove`）。
+
+### 2. 前の子ウィンドウを、次の子ウィンドウが絵を出すまで残す（`HdrSwapChainHost.cs`「切り替え中の子ウィンドウの引き継ぎ」）
+- 症状: 切り替えの一瞬、ImgA・ImgB と関係のない、同じフォルダーの PNG が裏に見える。見えた PNG は、そのセッションで最後に SDR 表示した画像だった（ログで確認）。
+- 原因: 親ウィンドウ（WPF のメインウィンドウ）は `WS_CLIPCHILDREN` 付きなので、子ウィンドウが重なっている部分は WPF が描き直さない。そこには子ウィンドウが乗る前に最後に描いた絵が残る。前の子ウィンドウが隠れてから次の子ウィンドウが最初の絵を出すまでのあいだ、それが見えていた。
+- 修正:
+  - 隠れようとした子ウィンドウは、その位置で最後の絵のまま残す（`TryBeginHold`）。きっかけは、`WM_WINDOWPOSCHANGING` の `SWP_HIDEWINDOW`（フラグを外す）、表示位置が空になるとき（描き直す前に止める）、`Dispose` / `DestroyWindowCore`（スワップチェーンとウィンドウを壊さずに残し、あとで `ReleaseHeldHost` で解放する）の 3 つ。
+  - 残しているあいだは、位置の追いかけと描き直しを止める。同時に残すのは 1 つだけ。
+  - 隠すタイミング（`OnHoldRendering`）:
+    - 次の子ウィンドウが絵を出した状態で表示されてから 2 フレーム後（`next-shown`）。
+    - 次の子ウィンドウがすでに表示されているときも、すぐには隠さず 2 フレーム残す（`overlap`）。Present が終わっても DWM が画面に出すのは次の更新なので、同じフレームで隠すとどちらの子ウィンドウも無い瞬間ができる。新しい子ウィンドウは上に出しておく。
+    - 絵を出す前の子ウィンドウが、見えているコンテナの中に 4 フレーム続けて無いとき（`no-pending`。次が SDR 画像のときなど）。
+    - 上限 90 フレーム（`timeout`）、待避用のウィンドウに移されたとき（`reparented`）、そのコンテナがまた表示されたとき（`visible-again`）。
+  - 隠すときは、どいた範囲を親ウィンドウに `InvalidateRect` する。
+  - HwndHost の `ShowWindowAsync(SW_HIDE)` は遅れて届くので、作った直後の Hidden のときの要求が表示後に届く。WPF 側で `IsVisible` が true のときの `SWP_HIDEWINDOW` は古い要求として無視する（`HDRHOLD: stale hide ignored`）。これが無いと、新しい子ウィンドウが自分自身を残す状態に入ってしまう。
+  - 一度絵を出した子ウィンドウが見えない位置に移るときは、描き直さずに 0x0 にするだけにする（描き直して Present すると、0x0 になる前にその絵が出ることがある）。
+
+### 3. 親ウィンドウの `WS_CLIPCHILDREN` を外す（標準で有効）
+- 2 だけでは、切り替えの瞬間に黒い画面が短く出て、細かな明滅に見えた。`WS_CLIPCHILDREN` を外すと WPF が子ウィンドウの下も描くようになり、古い絵も黒い画面も見えなくなった（実機で比較済み）。
+- HDR の子ウィンドウを最初に作るとき（`BuildWindowCore`）に外す。一度外したら、HDR 表示をやめても戻さない。
+- 付けたままにしたいときは `NEEVIEW_HDR_PARENT_KEEP_CLIPCHILDREN=1`（AppContext: `NeeView.HdrParentKeepClipChildren`）。付けたままだと黒い画面の明滅が出る。
+- 外すと、ほかの子ウィンドウ（動画再生など）の上に WPF が描いてしまうおそれがある。依頼者は動画再生を使わないので許容済み。動画再生は未確認（この環境では WPF の MediaPlayer が `InvalidWmpVersionException` で再生できず、今回の変更とは関係なく失敗している）。
+
+### 4. Present の前に子ウィンドウの位置と大きさを決める
+- `PresentCurrentBitmap` で `ApplyWindowRect` を `Present` より先に呼ぶようにした。先に Present すると、最初の絵は 0x0 のウィンドウに向けたものになる。
+- これだけでは黒い画面の明滅は消えなかった（3 が必要）。理屈として正しいので残している。
+
+### 既知の制限
+- HDR→SDR の切り替えでは、前の HDR 画像が 4 フレームほど SDR 画像の上に残る。
+- 縦横の形が違う切り替えでは、前の画像が新しい画像の外側に 2 フレームだけ見えることがある（実機では気にならなかった）。
+- `WS_CLIPCHILDREN` を外す前に描かれた古い絵は残るので、起動後の最初の画像ではちらつくことがある（標準の設定では、実機で観察されなかった）。
+
+### ログ
+- `HDRHOLD:` で始まる行。`Extract-HdrTimeline.ps1` の抽出対象に追加済み。
+  - `begin reason=hide|empty-rect|dispose|destroy, ... newerShown=True|False`
+  - `release reason=next-shown|overlap|no-pending|timeout|reparented|visible-again|replaced|new-request`
+  - `stale hide ignored`、`visible-changed`、`destroy deferred`、`parent WS_CLIPCHILDREN removed`、`parent has no WS_CLIPCHILDREN`
+- `HDRDBG: ApplyWindowRect` に `hwnd`、`shown`、`latest`（いちばん新しく表示された子ウィンドウか）を追加した。
+- 確認の目安: HDR→HDR の切り替えでは `release reason=overlap` または `next-shown` になる。`timeout` は 0 件が正常。
+
+## 直近で実施済みの変更（2026-12-02）: ページ削除まわり（実機確認済み）
+
+### 画像の削除後に次のページへ移らない（コミット `1ceb6e75a`）
+- `BookPageActionControl` の削除後の移動で `PageFrameBox.MoveTo(..., forceSelection: true)` を使う。HDR 表示中でも、読み込み完了を待たずに選択を切り替え、`KeepOnlyContainerVisible(next)` で前のコンテナを隠す（`HDRDBG: Force selection switch for page deletion`）。
+  - 「準備ができていない世代は表示しない」方針の例外。削除後に前のコンテナ（グレー）が残るのを避けるため。
+- 削除されたページの位置は、`page.Index`（削除前の値が残っている）を `Pages.Count - 1` で丸めて使い、番号が詰まったあとの「次のページ」に着地させる。
+- 削除対象のコンテンツを含むコンテナは Replace に上げ、廃棄済みのコンテンツへの `SetSource` を防ぐ。
+
+### 削除を元に戻すコマンド（コミット `f24c69c2a`）
+- `UndoDeleteFileCommand` を追加（`FileOperation`、`FileIO`、各言語の文言）。
+
 ## 2026-11-30 解決済み: アスペクト比崩れ（SDRフォールバック）
 
 - **実際の症状**: HDR+SDR 混在の高速ナビゲーション中に、目的の HDR 画像に止まった瞬間、約1秒間だけ**アスペクト比が崩れた SDR 画像**が表示されてから正しい HDR 画像に切り替わる。
@@ -17,7 +80,7 @@
 - 解決後ログでは `HDR transition committed reason=ready=1`、`aspect-mismatch-warning=0` を確認。
 - ReadyForDisplay 未発火が独立した問題として再発する可能性は排除できていないが、現時点では症状なし。
 
-## 直近で実施済みの変更（2026-12-02）: HDR 子ウィンドウの作り直し（未実機確認）
+## 直近で実施済みの変更（2026-12-02）: HDR 子ウィンドウの作り直し（実機確認済み）
 
 ### 問題
 - ズーム時に直前のズーム・パン位置に黒い領域が残る（拡大率が大きいときのみ）。
@@ -56,6 +119,8 @@
 - シェーダーが使えないときの copy-fallback は拡大縮小しない。
 
 ## 直近で実施済みの変更（2026-12-01）: HDR ズーム・パン修正
+
+注: この節の `UpdateHwndFromVisualTransform()`（`SetWindowPos` で子ウィンドウをズーム後の大きさに広げる方式）は、2026-12-02 の子ウィンドウの作り直しで置き換えられている。経緯として残している。
 
 ### 問題
 WPF の HwndHost の HWND は祖先の RenderTransform（ズーム・パン）に追従しない。
@@ -113,26 +178,29 @@ dotnet build NeeView/NeeView.csproj -c Debug -p:Platform=x64 -p:BuildProjectRefe
 ## 次エージェントへの最短指示（コピー用）
 以下をそのまま次エージェントへ渡すこと。
 
-1. [HDR_DEBUG_HANDOFF_2026-11-30.md](HDR_DEBUG_HANDOFF_2026-11-30.md) を最初に読む。
-2. 2026-12-01 のズーム・パン修正（上記）は実装済み。動作確認は実機で行うこと。
+1. この HANDOVER の「2026-12-03」の節を最初に読む。[HDR_DEBUG_HANDOFF_2026-11-30.md](HDR_DEBUG_HANDOFF_2026-11-30.md) は 2026-11-30 時点の経緯として読む。
+2. 2026-12-03 までの変更はすべて実機確認済み。P1（ベース先出しの抑制、Host/Fallback の可視連続性）も、実機で問題が見えない状態になっている（「進捗サマリ」参照）。
 3. 高速 HDR+SDR 混在ナビゲーションを再現後、以下を実行して最新ログを再抽出する。
 	- `./tools/HdrDiag/Extract-HdrTimeline.ps1 | Tee-Object -FilePath artifacts/hdrdiag/_latest_extract_repro_agent_followup.txt`
 4. 抽出サマリで以下を確認する。
 	- `HDR transition committed reason=ready` が増えているか（HDRGEN 世代が正常に流れているか）
 	- `Suppress swapchain continuation for non-ready HDR source` の件数と時系列
 	- `aspect-mismatch-warning` が出ていないか
-5. 次の実装優先順（P1）に従う。
-	- 「ベース先出し経路の抑制」→「Host/Fallback可視連続性改善」の順を守る。
+	- `HDRHOLD: release reason=` が HDR→HDR で `overlap` / `next-shown` になっているか、`timeout` が出ていないか
+5. 子ウィンドウの引き継ぎ（`HDRHOLD`）と、親ウィンドウの `WS_CLIPCHILDREN` を外す処理を壊さない。どちらかを外すと、切り替え時に古い SDR 画像や黒い画面が見える症状が戻る。
 6. watchdog強制コミットは禁止（forcedCommit=false方針を維持）。
 7. ビルド確認は `dotnet build NeeView/NeeView.csproj -c Debug -p:Platform=x64 -p:BuildProjectReferences=false` を使う。
 
 ## 目的
 HDR切替で発生する黒ベタ、旧フレームちらつき、輝度ちらつきを抑止し、品質優先で表示一貫性を確保する。
 
-## 進捗サマリ（2026-11-30時点）
-- P0の主要項目は実装済み。
+## 進捗サマリ（2026-12-03時点）
+- P0 は完了。
 - P1 の SDRフォールバック アスペクト比崩れ（Stretch.Fill 2か所）は解決済み。
-- 高速連打時の体感改善は継続中。主因は残P1（Host/Fallback可視連続性、ベース先出し抑制）に残っている可能性が高い。
+- P1 の残り 2 項目は、2026-12-03 の変更で実機上の症状が見えなくなった。
+  - Host/Fallback の可視連続性: 子ウィンドウの引き継ぎと `WS_CLIPCHILDREN` の除去で、切り替え時の隙間（古い絵、黒い画面）が無くなった。
+  - ベース先出しの抑制: HDR 表示では読み込み完了まで選択を切り替えず、新しいコントロールの代わりの画像（SDR）が見えている間も前の子ウィンドウが上を覆っているので、実機では SDR が先に出る見え方にならない。代わりの画像の表示そのものはコード上残っている（`HdrSwapChainImageContentControl.CreateTarget`）。
+- 残っているのは「既知の制限」（2026-12-03 の節）と P2。
 
 ### 実装済み（P0）
 1. 420ms閾値分岐を撤去し、HDR読込中は現フレーム維持へ変更。
@@ -147,10 +215,14 @@ HDR切替で発生する黒ベタ、旧フレームちらつき、輝度ちら�
 1. `BrushImageContentControl` / `HdrSwapChainImageContentControl._fallbackRectangle` の `Stretch.Fill` を `Stretch.Uniform` へ変更し、SDRフォールバック表示のアスペクト比崩れを解消。
 2. `ViewContent.SetSource` の `pageChanged` ガードで `Content = null` のみ実施（`_strategy` は保持）し、リサイクルコンテナでの誤画像表示とロードスタックの両方を解決。
 
-### 現時点の評価
+### 実装済み（P1 2026-12-03）
+1. HDR 表示では `IsReadyToPageMove` を常に有効にし、読み込み中の画面を見せない。
+2. 前の子ウィンドウを、次の子ウィンドウが絵を出すまで残す（`HDRHOLD`）。
+3. 親ウィンドウの `WS_CLIPCHILDREN` を外す。
+
+### 現時点の評価（2026-12-03）
 1. reason=watchdogコミットは抑止できている。
-2. 体感上の「過去画像が合間に見える」症状は依然として残る。
-3. 次はP1を前倒しし、ベース先出し抑制とHost/Fallback連続性を優先して詰めるべき。
+2. 「過去画像が合間に見える」「読み込み中の画面が見える」「黒い画面が明滅する」症状は、実機のスロー撮影で見えなくなった。
 
 ## 対象範囲
 - 対象: HDR画像のページ切替時の表示制御
@@ -230,12 +302,12 @@ HDR切替で発生する黒ベタ、旧フレームちらつき、輝度ちら�
 2. watchdogはタイムアウト観測と失効判定支援へ用途変更する。
 3. watchdog発火時に、現在表示維持と最新世代追従の確認ログを出す。
 
-### P1: HostとFallbackの可視連続性改善（最優先）
+### P1: HostとFallbackの可視連続性改善（2026-12-03 実機上は解消）
 1. 可視切替時にギャップが生じない状態遷移へ見直す。
 2. 短時間オーバーラップ許容を含め、黒ベタ不可視を優先する。
 3. 初期表示時と世代更新時の両方で連続性を検証する。
 
-### P1: ベース先出し経路の抑制（最優先）
+### P1: ベース先出し経路の抑制（2026-12-03 実機上は解消、コード上の代わりの画像は残る）
 1. payload未準備時の先行表示を品質優先モードで抑止する。
 2. HDR準備完了前は現フレーム維持を徹底する。
 
@@ -272,8 +344,8 @@ HDR切替で発生する黒ベタ、旧フレームちらつき、輝度ちら�
 ## 次セッションへの指示文（コピー用）
 以下を次セッション冒頭で実行すること。
 
-1. [HANDOVER.md](HANDOVER.md) と [HDR_DEBUG_HANDOFF_2026-11-30.md](HDR_DEBUG_HANDOFF_2026-11-30.md) を読む。P0 と「P1 一部（Stretch.Uniform）」は完了扱い。
-2. 残P1 の実装順は「ベース先出し抑制」→「Host/Fallback可視連続性改善」の順を守る。
+1. [HANDOVER.md](HANDOVER.md) の「2026-12-03」の節を読む。P0 と P1 は完了扱い（P1 は実機上の症状が解消した状態）。
+2. 子ウィンドウの引き継ぎ（`HDRHOLD`）と、親ウィンドウの `WS_CLIPCHILDREN` を外す処理を維持する。
 3. watchdogを表示強制トリガへ戻さない（forcedCommit=false維持）。
 4. 未Ready世代を暫定表示しない。
 5. HDRでもpreviousOverlay有効化案は採用しない。
