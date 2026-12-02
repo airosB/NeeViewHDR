@@ -435,7 +435,17 @@ namespace NeeView.PageFrames
             if (page is not null)
             {
                 var index = _bookContext.Pages.IndexOf(page);
-                position = new PagePosition(index < 0 ? 0 : index, 0);
+                if (index >= 0)
+                {
+                    position = new PagePosition(index, 0);
+                }
+                else
+                {
+                    // ページが削除された場合: page.Index は Remove 後も削除前の値を保持しているため
+                    // その位置に遷移すると renumbering 後の「次のページ」に正しく着地する。
+                    var clampedIndex = Math.Min(page.Index, _bookContext.Pages.Count - 1);
+                    position = new PagePosition(clampedIndex < 0 ? 0 : clampedIndex, 0);
+                }
             }
 
             MoveTo(position, LinkedListDirection.Next, false, false, true);
@@ -779,7 +789,8 @@ namespace NeeView.PageFrames
         /// <param name="positionFixed">ページ位置は補正済である</param>
         /// <param name="relational">移動は相対的な移動である。ページ補正に影響する</param>
         /// <param name="flush">スクロールを省略する</param>
-        public void MoveTo(PagePosition position, LinkedListDirection direction, bool positionFixed, bool relational, bool flush)
+        /// <param name="forceSelection">HDR モードでもコンテンツロード完了前に選択を更新する。ページ削除後の移動に使う</param>
+        public void MoveTo(PagePosition position, LinkedListDirection direction, bool positionFixed, bool relational, bool flush, bool forceSelection = false)
         {
             if (_disposedValue) return;
             if (!_bookContext.IsEnabled) return;
@@ -804,13 +815,19 @@ namespace NeeView.PageFrames
             if (_context.IsReadyToPageMove && !next.Value.IsStable && next.Value.Content is PageFrameContent item && item.GetViewContentState() < ViewContentState.Loaded)
             {
                 next.Value.SetStable(false);
-                if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+                if (Config.Current.Image.Standard.IsHdrDisplayEnabled && !forceSelection)
                 {
                     Trace.WriteLine($"HDRDBG: Delay selection switch until next container is loaded. next={next.Value.FrameRange}");
                 }
                 else
                 {
                     _selected.Set(next, true);
+                    if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+                    {
+                        // 削除後の強制遷移: ロード中でも next を表示して旧コンテナ（グレー）を隠す
+                        _containers.KeepOnlyContainerVisible(next);
+                        Trace.WriteLine($"HDRDBG: Force selection switch for page deletion. next={next.Value.FrameRange}");
+                    }
                 }
                 _delayMove.MoveTo(new PageFrameMoveParameter(next.Value, direction, true, relational, flush), next.Value);
             }
@@ -1448,6 +1465,9 @@ namespace NeeView.PageFrames
             foreach (var content in _containers.Select(e => e.Content).OfType<PageFrameContent>().Where(e => pages.Any(x => e.PageFrame.Contains(x))))
             {
                 content.DisposeViewContent();
+                // 廃棄済みコンテンツへの SetSource を防ぐため Replace に上げる。
+                // SetDirty(Moderate) が後から来ても DirtyLevel は増加方向にしか変わらないので上書きされない。
+                content.DirtyLevel = PageFrameDirtyLevel.Replace;
             }
         }
 

@@ -171,8 +171,8 @@ namespace NeeView
             DisposeViewContent(pages);
             await Task.Delay(16);
 
-            // 次のページ位置に移動
-            _box.MoveTo(new PagePosition(next?.Index ?? 0, 0), ComponentModel.LinkedListDirection.Next);
+            // 次のページ位置に移動 (HDR モードでもコンテンツロード完了前に選択を更新する)
+            _box.MoveTo(new PagePosition(next?.Index ?? 0, 0), ComponentModel.LinkedListDirection.Next, false, false, true, forceSelection: true);
         }
 
         /// <summary>
