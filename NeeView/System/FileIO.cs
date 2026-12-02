@@ -724,6 +724,11 @@ namespace NeeView
             var result = FileOperation.Delete(WindowTools.GetWindowHandle(), paths, Config.Current.System.IsRemoveWantNukeWarning);
         }
 
+        public static void UndoDelete()
+        {
+            FileOperation.UndoDelete();
+        }
+
         #endregion Delete
 
         #region Rename

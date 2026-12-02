@@ -125,6 +125,7 @@ namespace NeeView
                 new ExportBookAsCommand(),
                 new PrintCommand(),
                 new DeleteFileCommand(),
+                new UndoDeleteFileCommand(),
 
                 new OpenBookExplorerCommand(),
                 new OpenBookExternalAppAsCommand(),

@@ -206,6 +206,86 @@ namespace NeeView.IO
         }
 
         /// <summary>
+        /// Explorer の「元に戻す」(Ctrl+Z) を実行する。
+        /// </summary>
+        /// <remarks>
+        /// Shell.Application にはファイル操作の undo を呼ぶメソッドが無いため、
+        /// Explorer のフォルダービュー (SHELLDLL_DefView) に「元に戻す」メニューのコマンドを送る。
+        /// 戻るのは Explorer の undo 履歴の先頭なので、削除以外の操作が戻ることもある。
+        /// </remarks>
+        /// <returns>コマンドの送り先が見つかったときは true</returns>
+        public static bool UndoDelete()
+        {
+            var defView = FindShellDefView();
+            if (defView == IntPtr.Zero) return false;
+            return PostMessageW(defView, WM_COMMAND, (IntPtr)FCIDM_SHVIEW_UNDO, IntPtr.Zero);
+        }
+
+        private const uint WM_COMMAND = 0x0111;
+        private const int FCIDM_SHVIEW_UNDO = 0x701B;
+
+        /// <summary>
+        /// コマンドの送り先になる SHELLDLL_DefView を探す。
+        /// デスクトップのビューを優先し、無いときは開いている Explorer ウィンドウのビューを使う。
+        /// </summary>
+        private static IntPtr FindShellDefView()
+        {
+            // 通常、デスクトップのビューは Progman の子になる
+            var progman = FindWindowW("Progman", null);
+            if (progman != IntPtr.Zero)
+            {
+                var view = FindWindowExW(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
+                if (view != IntPtr.Zero) return view;
+            }
+
+            // 壁紙のスライドショーなどを使っていると、デスクトップのビューは WorkerW の子に移る
+            var workerW = IntPtr.Zero;
+            while ((workerW = FindWindowExW(IntPtr.Zero, workerW, "WorkerW", null)) != IntPtr.Zero)
+            {
+                var view = FindWindowExW(workerW, IntPtr.Zero, "SHELLDLL_DefView", null);
+                if (view != IntPtr.Zero) return view;
+            }
+
+            // デスクトップが見つからないときは、開いている Explorer ウィンドウのビューを探す
+            var cabinet = IntPtr.Zero;
+            while ((cabinet = FindWindowExW(IntPtr.Zero, cabinet, "CabinetWClass", null)) != IntPtr.Zero)
+            {
+                var view = FindDescendantWindow(cabinet, "SHELLDLL_DefView");
+                if (view != IntPtr.Zero) return view;
+            }
+
+            return IntPtr.Zero;
+        }
+
+        private static IntPtr FindDescendantWindow(IntPtr parent, string className)
+        {
+            var child = IntPtr.Zero;
+            while ((child = FindWindowExW(parent, child, null, null)) != IntPtr.Zero)
+            {
+                var buffer = new char[256];
+                var length = GetClassNameW(child, buffer, buffer.Length);
+                if (length > 0 && new string(buffer, 0, length) == className) return child;
+
+                var found = FindDescendantWindow(child, className);
+                if (found != IntPtr.Zero) return found;
+            }
+            return IntPtr.Zero;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindowW(string? lpClassName, string? lpWindowName);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindowExW(IntPtr hwndParent, IntPtr hwndChildAfter, string? lpszClass, string? lpszWindow);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassNameW(IntPtr hWnd, [Out] char[] lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        /// <summary>
         /// Check user cancellation exception
         /// </summary>
         /// <param name="ex"></param>
