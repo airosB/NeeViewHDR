@@ -55,7 +55,10 @@ namespace NeeView
 
         public PageSliderView()
         {
-            InitializeComponent();
+            using (StartupLog.Span("PageSliderView.InitializeComponent"))
+            {
+                InitializeComponent();
+            }
         }
 
 

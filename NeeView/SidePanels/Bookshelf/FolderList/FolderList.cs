@@ -444,7 +444,9 @@ namespace NeeView
         /// <exception cref="NotImplementedException"></exception>
         public async Task WaitAsync(CancellationToken cancellationToken)
         {
+            StartupLog.Mark($"{GetType().Name}.WaitAsync begin");
             await _busyLockEvent.WaitHandle.AsTask().WaitAsync(cancellationToken);
+            StartupLog.Mark($"{GetType().Name}.WaitAsync end");
         }
 
         /// <summary>
@@ -454,7 +456,12 @@ namespace NeeView
         {
             if (_disposedValue) return;
 
-            AppDispatcher.BeginInvoke(async () => await SetPlaceAsync(ValidateScheme(path), select, options));
+            StartupLog.Mark($"{GetType().Name}.RequestPlace queued: {path}");
+            AppDispatcher.BeginInvoke(async () =>
+            {
+                StartupLog.Mark($"{GetType().Name}.RequestPlace dispatched");
+                await SetPlaceAsync(ValidateScheme(path), select, options);
+            });
         }
 
         /// <summary>
@@ -496,6 +503,8 @@ namespace NeeView
             }
 
             using var busyLock = _busyLockEvent.CreateBusyLock();
+            using var setPlaceSpan = StartupLog.Span($"{GetType().Name}.SetPlaceAsync total");
+            StartupLog.Mark($"{GetType().Name}.SetPlaceAsync begin");
 
             // 現在フォルダーの情報を記憶
             SavePlace(Place, SelectedItem, GetFolderItemIndex(SelectedItem));
@@ -507,8 +516,15 @@ namespace NeeView
             var token = _updateFolderCancellationTokenSource.Token;
 
             using var busyScope = _busyCount.IncrementScoped();
+            StartupLog.Mark($"{GetType().Name}.SetPlaceAsync busyScope done");
 
-            path = await AsyncWrapper.ToAsync(() => path.ResolvePath().Normalize(), token);
+            StartupLog.Mark($"{GetType().Name}.SetPlaceAsync ResolvePath begin");
+            path = await AsyncWrapper.ToAsync(() =>
+            {
+                StartupLog.Mark($"{GetType().Name}.SetPlaceAsync ResolvePath running");
+                return path.ResolvePath().Normalize();
+            }, token);
+            StartupLog.Mark($"{GetType().Name}.SetPlaceAsync ResolvePath done");
 
             // 初期項目
             if (select == null)
@@ -526,11 +542,14 @@ namespace NeeView
             {
                 try
                 {
+                    StartupLog.Mark($"{GetType().Name}.SetPlaceAsync OnCollectionCreating begin");
                     OnCollectionCreating();
+                    StartupLog.Mark($"{GetType().Name}.SetPlaceAsync OnCollectionCreating end");
                     _isDirty = false;
 
                     // FolderCollection 更新
                     var collection = await CreateFixedFolderCollectionAsync(path, true, token);
+                    StartupLog.Mark($"{GetType().Name}.SetPlaceAsync CreateFixedFolderCollectionAsync done");
                     if (collection != null)
                     {
                         this.FolderCollection = collection;
@@ -540,13 +559,16 @@ namespace NeeView
 
                         if (Place is null) throw new InvalidOperationException("Place is not null when FolderCollection is not null");
 
+                        StartupLog.Mark($"{GetType().Name}.SetPlaceAsync RaiseCollectionChanged done");
                         SetSelectedItem(FixedItemPrioritizeCurrentBook(select), options.HasFlag(FolderSetPlaceOption.Focus));
+                        StartupLog.Mark($"{GetType().Name}.SetPlaceAsync SetSelectedItem done");
 
                         // 検索キーワード更新
                         _searchBoxModel?.ResetInputKeyword(Place.Search);
 
                         OnPlaceChanged(this, options);
                         PlaceChanged?.Invoke(this, EventArgs.Empty);
+                        StartupLog.Mark($"{GetType().Name}.SetPlaceAsync PlaceChanged done");
                     }
                 }
                 finally

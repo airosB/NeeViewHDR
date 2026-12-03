@@ -14,7 +14,10 @@ namespace NeeView
     {
         public ProgressBox()
         {
-            InitializeComponent();
+            using (StartupLog.Span("ProgressBox.InitializeComponent"))
+            {
+                InitializeComponent();
+            }
 
             this.DataContext = new ProgressBoxViewModel();
         }

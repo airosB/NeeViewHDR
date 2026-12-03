@@ -94,6 +94,7 @@ namespace NeeView
             _current = this;
 
             StartupLog.Mark("App.Startup begin");
+            StartupDispatcherProbe.Start();
 
             StartTime = DateTime.Now;
             Stopwatch.Start();

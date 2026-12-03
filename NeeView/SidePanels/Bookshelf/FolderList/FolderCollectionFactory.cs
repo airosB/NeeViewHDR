@@ -102,8 +102,11 @@ namespace NeeView
             FolderCollection collection;
             try
             {
+                StartupLog.Mark("FolderCollectionFactory.CreateEntryFolderCollectionAsync: new FolderEntryCollection begin");
                 collection = new FolderEntryCollection(path, isActive, _isOverlayEnabled) { AllowParentDirectory = allowParent };
+                StartupLog.Mark("FolderCollectionFactory.CreateEntryFolderCollectionAsync: InitializeItemsAsync begin");
                 await collection.InitializeItemsAsync(token);
+                StartupLog.Mark("FolderCollectionFactory.CreateEntryFolderCollectionAsync: InitializeItemsAsync end");
             }
             catch (OperationCanceledException)
             {
@@ -127,8 +130,11 @@ namespace NeeView
 
             _ = isActive;
 
+            StartupLog.Mark("FolderCollectionFactory.CreateBookmarkFolderCollectionAsync: new BookmarkFolderCollection begin");
             var collection = new BookmarkFolderCollection(path, _isOverlayEnabled) { AllowParentDirectory = allowParent };
+            StartupLog.Mark("FolderCollectionFactory.CreateBookmarkFolderCollectionAsync: InitializeItemsAsync begin");
             await collection.InitializeItemsAsync(token);
+            StartupLog.Mark("FolderCollectionFactory.CreateBookmarkFolderCollectionAsync: InitializeItemsAsync end");
 
             return collection;
         }

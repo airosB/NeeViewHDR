@@ -50,6 +50,7 @@ namespace NeeView
 
         public MainWindow()
         {
+            StartupLog.Mark("App.MainWindow ctor start (Window base ctor done)");
             NVInterop.NVFpReset();
 
             InitializeComponent();
@@ -559,6 +560,8 @@ namespace NeeView
 
             Debug.WriteLine($"App.MainWindow.ContentRendered.Done: {App.Current.Stopwatch.ElapsedMilliseconds}ms");
             StartupLog.Mark("App.MainWindow.ContentRendered.Done");
+            StartupDispatcherProbe.Stop();
+            StartupLog.Finish();
             Trace.WriteLine("App.MainWindow.ContentRendered Done");
 
             // 初回起動ダイアログ

@@ -18,7 +18,10 @@ namespace NeeView
 
         public MediaControlView()
         {
-            InitializeComponent();
+            using (StartupLog.Span("MediaControlView.InitializeComponent"))
+            {
+                InitializeComponent();
+            }
         }
 
 

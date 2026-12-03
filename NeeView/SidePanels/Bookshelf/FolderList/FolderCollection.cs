@@ -38,6 +38,7 @@ namespace NeeView
 
         protected FolderCollection(QueryPath path, bool isOverlayEnabled)
         {
+            StartupLog.Mark($"{GetType().Name}: FolderCollection ctor begin");
             _folderItemFactory = new FolderItemFactory(path, isOverlayEnabled);
 
             this.Place = path;
@@ -45,6 +46,7 @@ namespace NeeView
 
             // HACK: FullPathにする。過去のデータも修正が必要
             this.FolderParameter = new FolderParameter(Place.SimplePath);
+            StartupLog.Mark($"{GetType().Name}: FolderCollection ctor FolderParameter done");
             this.FolderParameter.PropertyChanged += (s, e) => ParameterChanged?.Invoke(s, EventArgs.Empty);
         }
 

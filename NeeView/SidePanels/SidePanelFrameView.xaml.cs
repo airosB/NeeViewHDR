@@ -189,7 +189,10 @@ namespace NeeView
         /// </summary>
         public SidePanelFrameView()
         {
-            InitializeComponent();
+            using (StartupLog.Span("SidePanelFrameView.InitializeComponent"))
+            {
+                InitializeComponent();
+            }
 
             InitializeViewModel(this.Source);
 

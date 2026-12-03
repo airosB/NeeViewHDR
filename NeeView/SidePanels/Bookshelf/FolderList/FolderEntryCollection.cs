@@ -32,6 +32,7 @@ namespace NeeView
             if (isWatchFileSystem)
             {
                 _engine = new FolderCollectionEngine(this);
+                StartupLog.Mark("FolderEntryCollection ctor: FolderCollectionEngine created");
             }
         }
 
@@ -43,7 +44,12 @@ namespace NeeView
 
         public override async Task InitializeItemsAsync(CancellationToken token)
         {
-            await Task.Run(() => InitializeItems(null, token), token);
+            await Task.Run(() =>
+            {
+                StartupLog.Mark("FolderEntryCollection.InitializeItems begin");
+                InitializeItems(null, token);
+                StartupLog.Mark("FolderEntryCollection.InitializeItems end");
+            }, token);
         }
 
         public void InitializeItems(FolderOrder? folderOrderHint, CancellationToken token)
@@ -70,6 +76,7 @@ namespace NeeView
                     try
                     {
                         var fileSystemInfos = directory.GetFileSystemInfos();
+                        StartupLog.Mark($"FolderEntryCollection: GetFileSystemInfos done ({fileSystemInfos.Length} entries)");
                         token.ThrowIfCancellationRequested();
 
                         var items = fileSystemInfos
@@ -90,13 +97,18 @@ namespace NeeView
                             items = items.Where(e => e.Type != FolderItemType.File).Concat(archives).ToList();
                         }
 
+                        StartupLog.Mark($"FolderEntryCollection: CreateFolderItem done ({items.Count} items)");
+
                         // 除外フィルター
                         items = BookshelfExcludeFilter.Filter(items);
+                        StartupLog.Mark("FolderEntryCollection: ExcludeFilter done");
 
                         var folderOrder = folderOrderHint.HasValue ? folderOrderHint.Value : FolderOrder;
                         var list = Sort(items, folderOrder, token);
+                        StartupLog.Mark("FolderEntryCollection: Sort done");
 
                         SetItems(list);
+                        StartupLog.Mark("FolderEntryCollection: SetItems done");
                     }
                     catch (Exception ex)
                     {
@@ -111,7 +123,9 @@ namespace NeeView
             {
                 // フォルダー監視
                 InitializeWatcher(Place.SimplePath);
+                StartupLog.Mark("FolderEntryCollection: InitializeWatcher done");
                 StartWatch();
+                StartupLog.Mark("FolderEntryCollection: StartWatch done");
             }
         }
 

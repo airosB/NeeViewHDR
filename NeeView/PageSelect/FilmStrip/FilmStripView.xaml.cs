@@ -109,7 +109,10 @@ namespace NeeView
 
         public FilmStripView()
         {
-            InitializeComponent();
+            using (StartupLog.Span("FilmStripView.InitializeComponent"))
+            {
+                InitializeComponent();
+            }
 
             _commandResource = new FilmStripItemCommandResource(FilmStripItemDetailToolTip.Current);
             InitializeCommand();

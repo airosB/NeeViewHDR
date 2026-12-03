@@ -20,7 +20,12 @@ namespace NeeView
 
         public override async Task InitializeItemsAsync(CancellationToken token)
         {
-            await Task.Run(() => InitializeItems(token), token);
+            await Task.Run(() =>
+            {
+                StartupLog.Mark("BookmarkFolderCollection.InitializeItems begin");
+                InitializeItems(token);
+                StartupLog.Mark("BookmarkFolderCollection.InitializeItems end");
+            }, token);
         }
 
         public void InitializeItems(CancellationToken token)

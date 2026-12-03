@@ -27,8 +27,10 @@ namespace NeeView
             _folderCollection = folderCollection;
 
             _engine = new DelaySingleJobEngine(nameof(FolderCollectionEngine));
+            StartupLog.Mark("FolderCollectionEngine ctor: DelaySingleJobEngine created");
             _engine.JobError += JobEngine_Error;
             _engine.StartEngine();
+            StartupLog.Mark("FolderCollectionEngine ctor: StartEngine done");
 
             FileIO.Replacing += FileIO_Replacing;
             FileIO.Replaced += FileIO_Replaced;

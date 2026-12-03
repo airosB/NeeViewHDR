@@ -23,7 +23,10 @@ namespace NeeView
 
         public AddressBarView()
         {
-            InitializeComponent();
+            using (StartupLog.Span("AddressBarView.InitializeComponent"))
+            {
+                InitializeComponent();
+            }
 
             this.AddressTextBox.PreviewMouseLeftButtonDown += AddressTextBox_PreviewMouseLeftButtonDown;
             this.AddressTextBox.GotFocus += AddressTextBox_GotFocus;

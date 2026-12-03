@@ -16,7 +16,10 @@ namespace NeeView
 
         public NormalInfoMessageView()
         {
-            InitializeComponent();
+            using (StartupLog.Span("NormalInfoMessageView.InitializeComponent"))
+            {
+                InitializeComponent();
+            }
             this.Root.DataContext = this;
         }
 

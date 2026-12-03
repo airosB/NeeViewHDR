@@ -15,6 +15,16 @@ namespace NeeView
         private static readonly Stopwatch _sw = Stopwatch.StartNew();
         private static readonly long _processOffsetMs = GetProcessOffsetMs();
         private static long _lastMs;
+        private static volatile bool _isFinished;
+
+        /// <summary>
+        /// 起動完了。以降のログ出力を止める
+        /// </summary>
+        public static void Finish()
+        {
+            Mark("StartupLog.Finish");
+            _isFinished = true;
+        }
 
         /// <summary>
         /// プロセス開始からの経過時間(ms)。
@@ -27,6 +37,8 @@ namespace NeeView
         /// </summary>
         public static void Mark(string label)
         {
+            if (_isFinished) return;
+
             var now = ElapsedMilliseconds;
             long delta;
             lock (_sw)
@@ -34,7 +46,7 @@ namespace NeeView
                 delta = now - _lastMs;
                 _lastMs = now;
             }
-            Trace.WriteLine($"{Prefix} {now,6}ms (+{delta,5}ms) {label} {GetJitText()}");
+            Trace.WriteLine($"{Prefix} {now,6}ms (+{delta,5}ms) {label} {GetJitText()} t={System.Environment.CurrentManagedThreadId}");
         }
 
         /// <summary>
@@ -78,8 +90,10 @@ namespace NeeView
 
             public void Dispose()
             {
+                if (_isFinished) return;
+
                 var now = ElapsedMilliseconds;
-                Trace.WriteLine($"{Prefix} {now,6}ms (span {now - _start,5}ms) {_label} {GetJitText()}");
+                Trace.WriteLine($"{Prefix} {now,6}ms (span {now - _start,5}ms) {_label} {GetJitText()} t={System.Environment.CurrentManagedThreadId}");
             }
         }
     }

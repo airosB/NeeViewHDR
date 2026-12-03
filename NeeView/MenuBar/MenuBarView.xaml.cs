@@ -16,7 +16,11 @@ namespace NeeView
 
         public MenuBarView()
         {
-            InitializeComponent();
+            StartupLog.Mark("MenuBarView ctor start (first child of MainWindow)");
+            using (StartupLog.Span("MenuBarView.InitializeComponent"))
+            {
+                InitializeComponent();
+            }
 
             this.Watermark.Visibility = Environment.Watermark ? Visibility.Visible : Visibility.Collapsed;
 
