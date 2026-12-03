@@ -48,7 +48,9 @@ namespace NeeView
         {
             while (true)
             {
+                StartupLog.Mark("UserSettingResource.Load: GetValidResource begin");
                 var res = _resource.GetValidResource();
+                StartupLog.Mark("UserSettingResource.Load: GetValidResource end");
                 if (res is null)
                 {
                     var ex = _resource.GetException();

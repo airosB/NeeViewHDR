@@ -118,12 +118,21 @@ namespace NeeView
 
         public static UserSetting? Load(Stream stream)
         {
-            return JsonSerializer.Deserialize<UserSetting>(stream, GetDeserializeOptions())?.Validate();
+            using var span = StartupLog.Span("UserSettingTools.Load (Deserialize+Validate)");
+            var options = GetDeserializeOptions();
+            StartupLog.Mark("UserSettingTools.Load: GetDeserializeOptions done");
+            var setting = JsonSerializer.Deserialize<UserSetting>(stream, options);
+            StartupLog.Mark("UserSettingTools.Load: Deserialize done");
+            var result = setting?.Validate();
+            StartupLog.Mark("UserSettingTools.Load: Validate done");
+            return result;
         }
 
         public static void Restore(UserSetting setting, UserSettingLoadOption options = UserSettingLoadOption.None)
         {
             if (setting == null) return;
+
+            using var span = StartupLog.Span("UserSettingTools.Restore");
 
             // コンフィグ反映
             if (setting.Config != null)
@@ -141,24 +150,30 @@ namespace NeeView
 
                 EffectProfileCollection.Current.Restore();
             }
+            StartupLog.Mark("Restore: Config done");
 
             if (!options.HasFlag(UserSettingLoadOption.KeepPanelLayout))
             {
                 // レイアウト反映
                 CustomLayoutPanelManager.RestoreMaybe();
             }
+            StartupLog.Mark("Restore: CustomLayoutPanelManager.RestoreMaybe done");
 
             // コマンド設定反映
             CommandTable.Current.RestoreCommandCollection(setting.Commands, true);
+            StartupLog.Mark("Restore: Commands done");
 
             // ドラッグアクション反映
             DragActionTable.Current.RestoreDragActionCollection(setting.DragActions);
+            StartupLog.Mark("Restore: DragActions done");
 
             // コンテキストメニュー設定反映
             ContextMenuSource.Current.Restore(setting.ContextMenu);
+            StartupLog.Mark("Restore: ContextMenu done");
 
             // SusiePlugins反映
             SusiePluginManager.Current.RestoreSusiePluginCollection(setting.SusiePlugins);
+            StartupLog.Mark("Restore: SusiePlugins done");
         }
 
         /// <summary>

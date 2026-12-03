@@ -93,6 +93,8 @@ namespace NeeView
         {
             _current = this;
 
+            StartupLog.Mark("App.Startup begin");
+
             StartTime = DateTime.Now;
             Stopwatch.Start();
 
@@ -102,6 +104,7 @@ namespace NeeView
             // 起動処理排他ロック取得。時間内 (30sec) に獲得できなければアプリ終了
             var bootLock = new BootProcessLock(30 * 1000);
             var bootLockKey = bootLock.Lock();
+            StartupLog.Mark("App.BootLock acquired");
 
             this.ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
@@ -156,6 +159,7 @@ namespace NeeView
             }
 
             Debug.WriteLine($"App.Initialized: {Stopwatch.ElapsedMilliseconds}ms");
+            StartupLog.Mark("App.Initialized");
 
             // ToolTipService default properties
             ToolTipService.BetweenShowDelayProperty.OverrideMetadata(typeof(DependencyObject), new FrameworkPropertyMetadata(0));
@@ -164,13 +168,17 @@ namespace NeeView
 
             // メインウィンドウ起動
             Trace.WriteLine("Create MainWindow");
+            StartupLog.Mark("App.MainWindow create begin");
             var mainWindow = new MainWindow();
+            StartupLog.Mark("App.MainWindow create end");
             WindowParameters.Initialize(mainWindow);
 
             NVInterop.NVFpReset();
 
             Trace.WriteLine("Show MainWindow");
+            StartupLog.Mark("App.MainWindow.Show begin");
             mainWindow.Show();
+            StartupLog.Mark("App.MainWindow.Show end");
 
             MessageDialog.IsShowInTaskBar = false;
         }
@@ -197,6 +205,7 @@ namespace NeeView
         private async Task InitializeAsync(StartupEventArgs e)
         {
             Debug.WriteLine($"App.InitializeAsync...: {Stopwatch.ElapsedMilliseconds}ms");
+            StartupLog.Mark("App.InitializeAsync begin");
 
             this.ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
@@ -214,13 +223,16 @@ namespace NeeView
             // AnimatedImage ライブラリ初期化
             Trace.WriteLine("Initialize AnimatedImage");
             AnimatedImageChecker.InitializeLibrary();
+            StartupLog.Mark("App.InitializeAsync: AnimatedImage done");
 
             Trace.WriteLine("Initialize TrueHDR probe");
             TrueHdrPresentationProbe.Initialize();
+            StartupLog.Mark("App.InitializeAsync: TrueHDR probe done");
 
             // APPXデータフォルダ移動 (ver.38)
             Trace.WriteLine("Correct LocalAppDataFolder (v38.0)");
             Environment.CorrectLocalAppDataFolder();
+            StartupLog.Mark("App.InitializeAsync: CorrectLocalAppDataFolder done");
 
             // カレントディレクトリを実行ファイルの場所に変更。ファイルロック回避のため
             System.IO.Directory.SetCurrentDirectory(Environment.AssemblyFolder);
@@ -229,6 +241,7 @@ namespace NeeView
             Trace.WriteLine("Run multi boot service");
             _multiBootService = new MultiBootService();
             await _multiBootService.UpdateServerProcess();
+            StartupLog.Mark("App.InitializeAsync: MultiBootService.UpdateServerProcess done");
 
             // セカンドプロセス判定
             Environment.IsSecondProcess = _multiBootService.IsServerExists;
@@ -243,6 +256,7 @@ namespace NeeView
             // create boot setting
             Trace.WriteLine("Create boot setting");
             var boot = settingResource.LoadBootSetting();
+            StartupLog.Mark("App.InitializeAsync: LoadBootSetting done");
             if (boot is null)
             {
                 Trace.WriteLine("Create full setting");
@@ -262,15 +276,18 @@ namespace NeeView
             // run remote command server
             Trace.WriteLine("Run remote command server");
             AppRemoteCommandServer.Current.Start();
+            StartupLog.Mark("App.InitializeAsync: RemoteCommandServer.Start done");
 
             // show splash screen
             Trace.WriteLine("Show splash screen");
             ShowSplashScreen(boot);
+            StartupLog.Mark("App.InitializeAsync: ShowSplashScreen done");
 
             // initialize before UserSetting
             Trace.WriteLine("Initialize Text Resource");
             var language = _option.Language ?? boot.Language;
             InitializeTextResource(language);
+            StartupLog.Mark("App.InitializeAsync: InitializeTextResource done");
 
             Trace.WriteLine("Initialize HtmlNode");
             InitializeHtmlNode();
@@ -283,6 +300,7 @@ namespace NeeView
             setting ??= CreateUserSetting(settingResource);
             SaveData.Current.SetUserSettingFileStamp(setting.FileStamp);
             UserSettingTools.Restore(setting, UserSettingLoadOption.ReplaceConfig);
+            StartupLog.Mark("App.InitializeAsync: UserSettingTools.Restore done");
 
             // fix language
             if (_option.Language is null)
@@ -310,6 +328,7 @@ namespace NeeView
             InitializeTheme();
 
             AppState.Current.Initialize();
+            StartupLog.Mark("App.InitializeAsync: AppState.Initialize done");
 
             // タスクトレイ起動が指定されているのにタスクトレイが有効でない場合は起動できない
             if (Option.IsTray == SwitchOption.on && !AppState.Current.IsTaskTrayEnabled)
@@ -646,19 +665,15 @@ namespace NeeView
 
         #region Develop
 
+        // NOTE: 起動時間計測のため Release でも有効。出力は Trace 経由 (LogFile 指定時)
         private IDisposable? DebugSpan([CallerMemberName] string callerMethodName = "")
         {
-#if DEBUG
-            return new DebugSpanScope(Stopwatch, "App." + callerMethodName);
-#else
-            return null;
-#endif
+            return StartupLog.Span("App." + callerMethodName);
         }
 
-        [Conditional("DEBUG")]
         private void DebugStamp(string label)
         {
-            DebugSpanScope.Dump(Stopwatch, "App." + label);
+            StartupLog.Mark("App." + label);
         }
 
         #endregion Develop

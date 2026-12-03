@@ -53,12 +53,14 @@ namespace NeeView
             NVInterop.NVFpReset();
 
             InitializeComponent();
+            StartupLog.Mark("App.MainWindow InitializeComponent done");
             WindowChromeTools.SetWindowChromeSource(this);
 
             // TextBox の ContextMenu のスタイルを変更する ... やりすぎ？
             // ThemeProfile.InitializeEditorContextMenuStyle(this);
 
             Debug.WriteLine($"App.MainWindow.Initialize: {App.Current.Stopwatch.ElapsedMilliseconds}ms");
+            StartupLog.Mark("App.MainWindow.Initialize");
 
             if (_current is not null) throw new InvalidOperationException();
             _current = this;
@@ -85,6 +87,7 @@ namespace NeeView
             // 固定画像初期化
             Trace.WriteLine("Initialize StaticImages");
             ThumbnailResource.InitializeStaticImages();
+            StartupLog.Mark("App.MainWindow InitializeStaticImages done");
             _ = FileIconCollection.Current.InitializeAsync();
 
             // FpReset 念のため
@@ -96,6 +99,7 @@ namespace NeeView
             // ViewComponent
             Trace.WriteLine("Initialize MainViewComponent");
             MainViewComponent.Initialize();
+            StartupLog.Mark("App.MainWindow MainViewComponent.Initialize done");
             _viewComponent = MainViewComponent.Current;
 
             // ViewComponent Mouse/TouchCommand
@@ -108,6 +112,7 @@ namespace NeeView
 
             // MainWindow : ViewModel
             _vm = new MainWindowViewModel(MainWindowModel.Current, _visibleAtOnceMessenger);
+            StartupLog.Mark("App.MainWindow ViewModel created");
             this.DataContext = _vm;
 
             _vm.FocusMainViewCall += (s, e) => _viewComponent.RaiseFocusMainViewRequest();
@@ -130,6 +135,7 @@ namespace NeeView
             // サイドパネル初期化
             Trace.WriteLine("Initialize CustomLayoutPanelManager");
             CustomLayoutPanelManager.Initialize();
+            StartupLog.Mark("App.MainWindow CustomLayoutPanelManager.Initialize done");
 
             // 各コントロールとモデルを関連付け
             _mediaControl = new MediaControl();
@@ -138,6 +144,7 @@ namespace NeeView
             this.FilmStripArea.Source = FilmStrip.Current;
             this.MenuBar.Source = new MenuBar(_windowStateManager);
             this.AddressBar.Source = new AddressBar();
+            StartupLog.Mark("App.MainWindow MenuBar/AddressBar created");
 
             _vm.MenuAutoHideDescription.SetMenuBar(this.MenuBar.Source);
 
@@ -221,6 +228,7 @@ namespace NeeView
             // page caption
             Trace.WriteLine("Initialize PageCaption");
             InitializePageCaption();
+            StartupLog.Mark("App.MainWindow InitializePageCaption done");
 
             // side panel quick hide
             this.MainViewPanelRect.PreviewMouseDown += (s, e) => _vm.AllPanelHideAtOnce();
@@ -232,6 +240,7 @@ namespace NeeView
             Debug_Initialize();
 
             Debug.WriteLine($"App.MainWindow.Initialize.Done: {App.Current.Stopwatch.ElapsedMilliseconds}ms");
+            StartupLog.Mark("App.MainWindow.Initialize.Done");
             Trace.WriteLine("App.MainWindow.Initialize Done");
         }
 
@@ -458,6 +467,7 @@ namespace NeeView
             base.OnSourceInitialized(e);
 
             Debug.WriteLine($"App.MainWindow.SourceInitialized: {App.Current.Stopwatch.ElapsedMilliseconds}ms");
+            StartupLog.Mark("App.MainWindow.SourceInitialized");
 
             if (App.Current.Resources["Window.Background"] is SolidColorBrush brush)
             {
@@ -480,6 +490,7 @@ namespace NeeView
             InitializeWindowPlace();
 
             Debug.WriteLine($"App.MainWindow.SourceInitialized.Done: {App.Current.Stopwatch.ElapsedMilliseconds}ms");
+            StartupLog.Mark("App.MainWindow.SourceInitialized.Done");
             Trace.WriteLine("App.MainWindow.SourceInitialized Done");
         }
 
@@ -491,6 +502,7 @@ namespace NeeView
         private void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
             Debug.WriteLine($"App.MainWindow.Loaded: {App.Current.Stopwatch.ElapsedMilliseconds}ms");
+            StartupLog.Mark("App.MainWindow.Loaded");
 
             MessageDialog.OwnerWindow = this;
 
@@ -526,6 +538,7 @@ namespace NeeView
             }
 
             Debug.WriteLine($"App.MainWindow.Loaded.Done: {App.Current.Stopwatch.ElapsedMilliseconds}ms");
+            StartupLog.Mark("App.MainWindow.Loaded.Done");
             Trace.WriteLine("App.MainWindow.Loaded Done");
         }
 
@@ -533,6 +546,7 @@ namespace NeeView
         private async void MainWindow_ContentRendered(object sender, EventArgs e)
         {
             Debug.WriteLine($"App.MainWindow.ContentRendered: {App.Current.Stopwatch.ElapsedMilliseconds}ms");
+            StartupLog.Mark("App.MainWindow.ContentRendered");
 
             Trace.WriteLine("ViewModel.ContentRenderedAsync");
             await _vm.ContentRenderedAsync();
@@ -544,6 +558,7 @@ namespace NeeView
             }
 
             Debug.WriteLine($"App.MainWindow.ContentRendered.Done: {App.Current.Stopwatch.ElapsedMilliseconds}ms");
+            StartupLog.Mark("App.MainWindow.ContentRendered.Done");
             Trace.WriteLine("App.MainWindow.ContentRendered Done");
 
             // 初回起動ダイアログ

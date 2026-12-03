@@ -27,6 +27,7 @@ namespace NeeView
 
         public static void Initialize()
         {
+            using var span = StartupLog.Span("TrueHdrPresentationProbe.Initialize");
             Capability = Probe();
             Trace.WriteLine($"HDR: TrueHDR probe ready={Capability.IsReadyForSwapChainPath}, detail={Capability.Detail}");
         }
@@ -38,6 +39,7 @@ namespace NeeView
 
             try
             {
+                StartupLog.Mark("TrueHDR probe: D3D11CreateDevice begin");
                 var result = D3D11CreateDevice(
                     null,
                     DriverType.Hardware,
@@ -51,6 +53,7 @@ namespace NeeView
                     return new TrueHdrPresentationCapability(false, false, false, false, false, $"D3D11CreateDevice failed: {result.Code}");
                 }
 
+                StartupLog.Mark("TrueHDR probe: D3D11CreateDevice end");
                 var f16Support = device.CheckFormatSupport(Format.R16G16B16A16_Float);
                 var supportsFloat16 = (f16Support & FormatSupport.RenderTarget) != 0;
 

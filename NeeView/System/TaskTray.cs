@@ -14,8 +14,13 @@ public partial class TaskTray : IDisposable
 
     static TaskTray()
     {
-        var notifyIcon = CreateTaskbarIcon();
-        var mutexName = "NeeView-" + notifyIcon.TrayIcon.Id.ToString();
+        using var span = StartupLog.Span("TaskTray.StaticCtor");
+
+        // NOTE: TaskbarIcon を生成せずに Mutex 名の Id を求める。
+        //       TaskbarIcon の TrayIcon.Id は、実行ファイルのパスから作られる Guid で、
+        //       TrayIcon の既定コンストラクターと同じ値になる
+        var trayIconId = H.NotifyIcon.Core.TrayIcon.CreateUniqueGuidForProcessPath();
+        var mutexName = "NeeView-" + trayIconId.ToString();
 
         _mutex = new Mutex(false, mutexName);
     }
@@ -57,6 +62,7 @@ public partial class TaskTray : IDisposable
 
         if (isOwner)
         {
+            using var span = StartupLog.Span("TaskTray.Open");
             _notifyIcon = CreateTaskbarIcon();
             _notifyIcon.ForceCreate(enablesEfficiencyMode: false);
         }

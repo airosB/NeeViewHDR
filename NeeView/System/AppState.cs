@@ -43,6 +43,8 @@ namespace NeeView
 
         public void Initialize()
         {
+            using var span = StartupLog.Span("AppState.Initialize");
+
             Config.Current.System.SubscribePropertyChanged(nameof(SystemConfig.IsTaskTrayEnabled),
                 (s, e) => UpdateTaskTray());
 
@@ -73,6 +75,7 @@ namespace NeeView
         /// </summary>
         private void UpdateTaskTray()
         {
+            using var span = StartupLog.Span("AppState.UpdateTaskTray");
             IsTaskTrayEnabled = Config.Current.System.IsTaskTrayEnabled || App.Current.Option.IsTray == SwitchOption.on;
         }
 

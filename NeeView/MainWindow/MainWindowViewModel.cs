@@ -189,7 +189,9 @@ namespace NeeView
             _initialized = true;
 
             await _model.LoadedAsync();
+            StartupLog.Mark("App.MainWindowViewModel Model.LoadedAsync done");
             _model.ContentRendered();
+            StartupLog.Mark("App.MainWindowViewModel Model.ContentRendered done");
         }
 
         /// <summary>

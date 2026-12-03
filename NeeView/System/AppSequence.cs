@@ -42,15 +42,18 @@ namespace NeeView
 
             // サイドパネル復元
             Trace.WriteLine("Restore layout panels");
+            StartupLog.Mark("AppSequence: Restore layout panels");
             CustomLayoutPanelManager.Current.Restore();
 
             // Susie起動
             // TODO: 非同期化できないか？
             Trace.WriteLine("Initialize Susie");
+            StartupLog.Mark("AppSequence: Initialize Susie");
             SusiePluginManager.Current.Initialize();
 
             // データ読み込み
             LoadData();
+            StartupLog.Mark("AppSequence: InitializeMinimize done");
         }
 
         /// <summary>
@@ -65,9 +68,12 @@ namespace NeeView
 
             // SaveDataSync活動開始
             Trace.WriteLine("Initialize SaveDataSync");
+            StartupLog.Mark("AppSequence: Initialize SaveDataSync");
             SaveDataSync.Current.Initialize();
 
+            StartupLog.Mark("AppSequence: SaveDataSync initialized");
             await StartAsync();
+            StartupLog.Mark("AppSequence: StartAsync done");
 
 #if DEBUG
             // [開発用] デバッグアクションの実行
@@ -102,24 +108,30 @@ namespace NeeView
         {
             // 非同期初期化処理を待機
             Trace.WriteLine("Wait Process..");
+            StartupLog.Mark("AppSequence: Wait Process..");
             await ProcessJobEngine.Current.WaitPropertyAsync(nameof(ProcessJobEngine.IsBusy), x => x.IsBusy == false);
 
             // ブック初期化
             Trace.WriteLine("Load first book");
+            StartupLog.Mark("AppSequence: Load first book");
             LoadFirstBook();
+            StartupLog.Mark("AppSequence: LoadFirstBook done");
 
             // スライドショーの自動再生
             PlaySlideshow();
 
             // パネル初期化待機
             Trace.WriteLine("Wait bookmark panel");
+            StartupLog.Mark("AppSequence: Wait bookmark panel");
             await BookmarkFolderList.Current.WaitAsync(CancellationToken.None);
             
             Trace.WriteLine("Wait bookshelf panel");
+            StartupLog.Mark("AppSequence: Wait bookshelf panel");
             await BookshelfFolderList.Current.WaitAsync(CancellationToken.None);
 
             // 最初のスクリプト実行
             Trace.WriteLine("Run start script");
+            StartupLog.Mark("AppSequence: Run start script");
             RunStartupScript();
         }
 
@@ -130,22 +142,27 @@ namespace NeeView
         {
             // 履歴読み込み
             Trace.WriteLine("Load History");
+            StartupLog.Mark("AppSequence: Load History");
             SaveData.Current.LoadHistory();
 
             // フォルダー設定読み込み
             Trace.WriteLine("Load FolderConfig");
+            StartupLog.Mark("AppSequence: Load FolderConfig");
             SaveData.Current.LoadFolderConfig();
 
             // ブックマーク読み込み
             Trace.WriteLine("Load Bookmark");
+            StartupLog.Mark("AppSequence: Load Bookmark");
             SaveData.Current.LoadBookmark();
 
             // クイックアクセス読み込み
             Trace.WriteLine("Load QuickAccess");
+            StartupLog.Mark("AppSequence: Load QuickAccess");
             SaveData.Current.LoadQuickAccess();
 
             // プレイリスト読み込み
             Trace.WriteLine("Initialize PlaylistHub");
+            StartupLog.Mark("AppSequence: Initialize PlaylistHub");
             PlaylistHub.Current.Initialize();
         }
 
@@ -172,6 +189,7 @@ namespace NeeView
             if (App.Current.Option.IsSlideShow != null ? App.Current.Option.IsSlideShow == SwitchOption.on : Config.Current.StartUp.IsAutoPlaySlideShow)
             {
                 Trace.WriteLine("Play slideshow");
+                StartupLog.Mark("AppSequence: Play slideshow");
                 SlideShow.Current.Play();
             }
         }
