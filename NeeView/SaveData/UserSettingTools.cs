@@ -12,7 +12,7 @@ namespace NeeView
     public static class UserSettingTools
     {
         private static JsonSerializerOptions? _serializeOptions;
-        private static JsonSerializerOptions? _deserializeOptions;
+        private static readonly Lazy<JsonSerializerOptions> _deserializeOptions = new(CreateDeserializeOptions);
 
         public static FormatVersion? UserSettingFormat { get; private set; }
 
@@ -217,8 +217,29 @@ namespace NeeView
         /// <returns></returns>
         public static JsonSerializerOptions GetDeserializeOptions()
         {
-            _deserializeOptions ??= CreateDeserializeOptions();
-            return _deserializeOptions;
+            return _deserializeOptions.Value;
+        }
+
+        /// <summary>
+        /// 設定デシリアライズの事前準備
+        /// </summary>
+        /// <remarks>
+        /// UserSetting の型情報の構築はリフレクションと JIT で時間がかかるので、
+        /// 設定を読み込む前に別スレッドで済ませておくために呼ぶ。
+        /// UserSetting や Config のインスタンスは作らない。
+        /// </remarks>
+        public static void WarmUpDeserializer()
+        {
+            try
+            {
+                using var span = StartupLog.Span("UserSettingTools.WarmUpDeserializer (background)");
+                _ = GetDeserializeOptions().GetTypeInfo(typeof(UserSetting));
+            }
+            catch (Exception ex)
+            {
+                // 事前準備なので失敗しても無視する。本番の読み込みで改めて例外になる
+                Trace.WriteLine($"UserSettingTools.WarmUpDeserializer: {ex.Message}");
+            }
         }
 
 

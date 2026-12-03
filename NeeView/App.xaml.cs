@@ -220,6 +220,9 @@ namespace NeeView
                 await WaitForProcessExitAsync(pid);
             }
 
+            // 設定デシリアライズの事前準備 (別スレッド)
+            _ = Task.Run(UserSettingTools.WarmUpDeserializer);
+
             // AnimatedImage ライブラリ初期化
             Trace.WriteLine("Initialize AnimatedImage");
             AnimatedImageChecker.InitializeLibrary();
