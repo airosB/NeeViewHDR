@@ -1,5 +1,8 @@
 > [!NOTE]
-> NeeViewHDR is a fork of NeeView designed to display HDR images, including those with Gain Maps.
+> NeeViewHDR is an unofficial fork of [NeeView](https://github.com/neelabo/NeeView) designed to display HDR images, including those with Gain Maps.
+> It is not affiliated with or endorsed by the original author.
+> **Please do not report NeeViewHDR problems to the NeeView project.**
+>
 > - Added a new GPU rendering path specifically for HDR images
 > - Left the existing SDR rendering path mostly untouched
 > - Added a command to toggle HDR ON/OFF, which can be assigned to a keyboard shortcut
@@ -7,6 +10,15 @@
 > I also threw in a few extra features I personally wanted:
 > - An undo feature for images deleted within NeeView (a rough implementation that simply mimics pressing Ctrl+Z in File Explorer)
 > - Registered the above feature as an assignable command
+>
+> **Download:** [NeeViewHDR Releases](https://github.com/airosB/NeeViewHDR/releases)
+>
+> **Version numbers:** NeeViewHDR keeps the version number of the NeeView release it is based on, and adds its own revision number after it.
+> For example, `46.3-hdr.1` is the first NeeViewHDR release based on NeeView 46.3.
+>
+> **License:** NeeView is created by Ito Mitsuhiro (nee) and released under the MIT License. NeeViewHDR is distributed under the same license. See [LICENSE.md](LICENSE.md).
+>
+> Everything below this note is the original NeeView README.
 
 
 # <img src="docs/assets/images/AppIcon.png" align="absmiddle"/>  NeeView

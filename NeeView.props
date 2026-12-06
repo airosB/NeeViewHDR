@@ -4,4 +4,25 @@
     <Authors>NeeLaboratory</Authors>
     <Copyright>Copyright © 2016-2026 Ito Mitsuhiro (nee)</Copyright>
   </PropertyGroup>
+
+  <!--
+    NeeViewHDR のバージョン。
+    本家の番号 (NeeViewVersion.xml) はそのまま残し、HDR 版の改訂番号を -hdr.N として後ろに付ける。
+    46.3 をもとにした 1 回目のリリースなら 46.3-hdr.1 になる。
+    本家の番号が上がったら NeeViewHdrRevision を 1 に戻す。
+  -->
+  <PropertyGroup>
+    <NeeViewHdrRevision>1</NeeViewHdrRevision>
+  </PropertyGroup>
+
+  <!-- _Version.props が無い手元のビルドでも、本家の番号でビルドする -->
+  <PropertyGroup Condition="'$(VersionPrefix)' == ''">
+    <NeeViewBaseVersion>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)NeeViewVersion.xml')), '\d+\.\d+').Value)</NeeViewBaseVersion>
+    <VersionPrefix>$(NeeViewBaseVersion).0</VersionPrefix>
+  </PropertyGroup>
+
+  <!-- 安定版のときは -hdr.N を付ける。alpha や beta などの suffix があるときはそちらを優先する -->
+  <PropertyGroup Condition="'$(VersionSuffix)' == ''">
+    <VersionSuffix>hdr.$(NeeViewHdrRevision)</VersionSuffix>
+  </PropertyGroup>
 </Project>

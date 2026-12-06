@@ -148,10 +148,10 @@ $neeview = Join-Path $projectPath $outputPath
 $neeview_profile = "$neeview\Profile"
 
 Write-Host "Create en-us Embedded Documents..."
-Start-Process -FilePath "$neeview\NeeView.exe" -Wait -WindowStyle Minimized -ArgumentList "--debug=export-docs -l en -n"
+Start-Process -FilePath "$neeview\NeeViewHDR.exe" -Wait -WindowStyle Minimized -ArgumentList "--debug=export-docs -l en -n"
 
 Write-Host "Create ja-jp Embedded Documents..."
-Start-Process -FilePath "$neeview\NeeView.exe" -Wait -WindowStyle Minimized -ArgumentList "--debug=export-docs -l ja -n"
+Start-Process -FilePath "$neeview\NeeViewHDR.exe" -Wait -WindowStyle Minimized -ArgumentList "--debug=export-docs -l ja -n"
 
 Write-Host "Export for docs."
 Write-CultureDocs "en-us"

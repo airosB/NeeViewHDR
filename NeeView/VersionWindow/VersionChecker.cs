@@ -2,10 +2,12 @@
 using NeeView.Properties;
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -14,25 +16,29 @@ namespace NeeView
     /// <summary>
     /// バージョンチェッカー
     /// </summary>
-    public class VersionChecker : ObservableObject
+    public partial class VersionChecker : ObservableObject
     {
+        // 更新の確認先になるリポジトリ。フォーク元ではなく HDR 版のリポジトリを見る
+        private const string GitHubRepository = "airosB/NeeViewHDR";
+
         private volatile bool _isChecking = false;
         private volatile bool _isChecked = false;
-        private string _latestVersionUrl = "https://github.com/neelabo/NeeView/releases";
+        private string _latestVersionUrl = $"https://github.com/{GitHubRepository}/releases";
         private bool _isExistNewVersion;
         private string? _message;
 
 
         public VersionChecker()
         {
-            CurrentVersion = Environment.CheckVersion;
-            LatestVersion = new FormatVersion(Environment.SolutionName, 0, 0, 0);
+            var checkVersion = Environment.CheckVersion;
+            CurrentVersion = new ReleaseVersion(checkVersion.MajorVersion, checkVersion.MinorVersion, Environment.HdrRevision);
+            LatestVersion = ReleaseVersion.Zero;
         }
 
         public bool IsEnabled => Config.Current.System.IsNetworkEnabled && !Environment.IsAppxPackage && !Environment.IsAlphaRelease && !Environment.IsBetaRelease;
 
-        public FormatVersion CurrentVersion { get; set; }
-        public FormatVersion LatestVersion { get; set; }
+        public ReleaseVersion CurrentVersion { get; set; }
+        public ReleaseVersion LatestVersion { get; set; }
 
         public string LatestVersionUrl
         {
@@ -60,7 +66,7 @@ namespace NeeView
             if (IsEnabled)
             {
                 // チェック開始
-                LatestVersion = new FormatVersion(Environment.SolutionName, 0, 0, 0);
+                LatestVersion = ReleaseVersion.Zero;
                 Message = TextResources.GetString("VersionChecker.Message.Checking");
                 Task.Run(async () => await CheckVersionAsync(CancellationToken.None));
             }
@@ -73,9 +79,10 @@ namespace NeeView
             try
             {
                 var release = await GetLatestReleaseAsync(token);
-                if (release is not null)
+                var latestVersion = release is not null ? ReleaseVersion.Parse(release.TagName) : null;
+                if (release is not null && latestVersion is not null)
                 {
-                    LatestVersion = new FormatVersion(Environment.SolutionName, release.TagName);
+                    LatestVersion = latestVersion;
                     LatestVersionUrl = release.HtmlUrl;
 
                     Debug.WriteLine($"Current: {CurrentVersion}, Latest: {LatestVersion}");
@@ -119,7 +126,7 @@ namespace NeeView
             client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
             client.DefaultRequestHeaders.Add("X-GitHub-Api-Version", "2022-11-28");
 
-            var requestUrl = "https://api.github.com/repos/neelabo/NeeView/releases/latest";
+            var requestUrl = $"https://api.github.com/repos/{GitHubRepository}/releases/latest";
 
             var options = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower, };
             var response = await client.GetFromJsonAsync<GitHubRelease>(requestUrl, options, token);
@@ -133,6 +140,50 @@ namespace NeeView
             public string Name { get; set; } = "";
             public string Body { get; set; } = "";
             public string HtmlUrl { get; set; } = "";
+        }
+
+
+        /// <summary>
+        /// 更新の確認に使うバージョン
+        /// </summary>
+        /// <remarks>
+        /// 本家の番号 (Major.Minor) を先に比べ、同じなら HDR 版の改訂番号で比べる。
+        /// タグ 46.3-hdr.1 は (46, 3, 1)、hdr の付かないタグ 46.3 は (46, 3, 0) になる
+        /// </remarks>
+        public partial record class ReleaseVersion(int Major, int Minor, int HdrRevision) : IComparable<ReleaseVersion>
+        {
+            public static ReleaseVersion Zero { get; } = new(0, 0, 0);
+
+            [GeneratedRegex(@"^v?(?<major>\d+)\.(?<minor>\d+)(?:-hdr\.(?<hdr>\d+))?$", RegexOptions.IgnoreCase)]
+            private static partial Regex _tagRegex { get; }
+
+            /// <summary>
+            /// リリースのタグ名から読み取る
+            /// </summary>
+            /// <returns>読み取れない形のタグのときは null</returns>
+            public static ReleaseVersion? Parse(string tagName)
+            {
+                var match = _tagRegex.Match(tagName.Trim());
+                if (!match.Success) return null;
+
+                var major = int.Parse(match.Groups["major"].Value, CultureInfo.InvariantCulture);
+                var minor = int.Parse(match.Groups["minor"].Value, CultureInfo.InvariantCulture);
+                var hdr = match.Groups["hdr"].Success ? int.Parse(match.Groups["hdr"].Value, CultureInfo.InvariantCulture) : 0;
+                return new ReleaseVersion(major, minor, hdr);
+            }
+
+            public int CompareTo(ReleaseVersion? other)
+            {
+                if (other is null) return 1;
+                if (Major != other.Major) return Major.CompareTo(other.Major);
+                if (Minor != other.Minor) return Minor.CompareTo(other.Minor);
+                return HdrRevision.CompareTo(other.HdrRevision);
+            }
+
+            public override string ToString()
+            {
+                return HdrRevision > 0 ? $"{Major}.{Minor}-hdr.{HdrRevision}" : $"{Major}.{Minor}";
+            }
         }
     }
 }

@@ -22,6 +22,18 @@
     <Description>Image viewer</Description>
   </PropertyGroup>
 
+  <!--
+    HDR 版は NeeViewHDR.exe としてビルドする。
+    変わるのはファイル名だけにして、名前空間とアプリ名は本家と同じ NeeView のままにしておく。
+    アプリ名は設定ファイルの形式名にも使われるので、変えると本家の設定ファイルと互換が無くなる
+  -->
+  <PropertyGroup>
+    <AssemblyName>NeeViewHDR</AssemblyName>
+    <RootNamespace>NeeView</RootNamespace>
+    <AssemblyTitle>NeeView</AssemblyTitle>
+    <Product>NeeView</Product>
+  </PropertyGroup>
+
   <PropertyGroup Condition="'$(Configuration)'=='Remote'">
     <OutputPath>C:\NeeLaboratory\NeeView\Debug\</OutputPath>
   </PropertyGroup>

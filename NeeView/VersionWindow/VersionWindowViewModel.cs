@@ -25,7 +25,7 @@ namespace NeeView
         public string ApplicationName => Environment.ApplicationName;
         public string DisplayVersion => Environment.DisplayVersion;
         public string LicenseUri { get; private set; }
-        public string ProjectUri => "https://neelabo.github.io/NeeView";
+        public string ProjectUri => "https://github.com/airosB/NeeViewHDR";
         public bool IsCheckerEnabled => Checker.IsEnabled;
 
         public BitmapFrame Icon { get; set; }

@@ -5,6 +5,7 @@ using NeeLaboratory.Text;
 using NeeView.Properties;
 using System;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Security;
@@ -27,6 +28,11 @@ namespace NeeView
 
         [GeneratedRegex(@"-(?<tag>[a-z]+)(?<ver>\.\d+)+")]
         private static partial Regex _releaseTypeRegex { get; }
+
+        private const string HdrRevisionTag = "hdr";
+
+        [GeneratedRegex(@"-hdr\.(?<ver>\d+)")]
+        private static partial Regex _hdrRevisionRegex { get; }
 
         private static string? _localApplicationDataPath;
         private static string? _userDataPath;
@@ -131,15 +137,16 @@ namespace NeeView
         {
             get
             {
-                return ReleaseType switch
+                var version = ReleaseType switch
                 {
                     ReleaseDevTag
                         => ProductVersion + "-Dev",
                     ReleaseStableTag
-                        => ApplicationVersion,
+                        => ApplicationVersion + HdrVersionSuffix,
                     _
                         => ApplicationVersion + $"-{ReleaseType}{ReleaseNumber} / Rev {Revision}"
                 };
+                return version + " [HDR Mod]";
             }
         }
 
@@ -155,7 +162,7 @@ namespace NeeView
                     ReleaseDevTag
                         => ProductVersion + "-Dev",
                     ReleaseStableTag
-                        => ApplicationVersion,
+                        => ApplicationVersion + HdrVersionSuffix,
                     _
                         => ApplicationVersion + $"-{ReleaseType}{ReleaseNumber}"
                 };
@@ -370,6 +377,19 @@ namespace NeeView
         public static string ReleaseType { get; private set; } = "";
         public static string ReleaseNumber { get; private set; } = "";
 
+        /// <summary>
+        /// HDR 版の改訂番号
+        /// </summary>
+        /// <remarks>
+        /// 46.3-hdr.1 なら 1 になる。-hdr.N の付かないビルドでは 0
+        /// </remarks>
+        public static int HdrRevision { get; private set; }
+
+        /// <summary>
+        /// 表示用の HDR 版の改訂番号。改訂番号が無いときは空文字列になる
+        /// </summary>
+        public static string HdrVersionSuffix => HdrRevision > 0 ? $"-{HdrRevisionTag}.{HdrRevision}" : "";
+
         public static bool IsDevPackage => PackageType == "Dev";
         public static bool IsZipPackage => PackageType == "Zip";
         public static bool IsMsiPackage => PackageType == "Msi";
@@ -549,6 +569,7 @@ namespace NeeView
 
             // リリースタイプの取得
             (ReleaseType, ReleaseNumber) = GetReleaseType(asm);
+            HdrRevision = GetHdrRevision(asm);
         }
 
         /// <summary>
@@ -570,7 +591,8 @@ namespace NeeView
             if (informationalVersion is not null)
             {
                 var match = _releaseTypeRegex.Match(informationalVersion);
-                if (match.Success)
+                // -hdr.N は HDR 版の改訂番号なので、プレリリースではなく安定版として扱う
+                if (match.Success && match.Groups["tag"].Value != HdrRevisionTag)
                 {
                     return (match.Groups["tag"].Value.ToTitleCase(), match.Groups["ver"].Value);
                 }
@@ -578,6 +600,20 @@ namespace NeeView
 
             // それ以外は安定版とみなす
             return (ReleaseStableTag, "");
+        }
+
+        /// <summary>
+        /// HDR 版の改訂番号の取得
+        /// </summary>
+        /// <param name="asm"></param>
+        /// <returns>ファイルのバージョン情報の -hdr.N の N。見つからないときは 0</returns>
+        private static int GetHdrRevision(Assembly asm)
+        {
+            var informationalVersion = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+            if (informationalVersion is null) return 0;
+
+            var match = _hdrRevisionRegex.Match(informationalVersion);
+            return match.Success ? int.Parse(match.Groups["ver"].Value, CultureInfo.InvariantCulture) : 0;
         }
 
         /// <summary>
