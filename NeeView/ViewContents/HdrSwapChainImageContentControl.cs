@@ -59,6 +59,11 @@ namespace NeeView
         private double _lastFrameDiagnosticsRenderingTime = double.NaN;
         private readonly int _instanceId;
 
+        // 作り始めた時刻。フィールドの初期化子は基底クラスのコンストラクタより先に走るので、
+        // 基底クラスから呼ばれる CreateTarget の分も含めて測れる。
+        private readonly long _perfCreatedAt = HdrPerfLog.Now;
+        private double _perfFallbackImageMs;
+
         private sealed class BrightnessSnapshot
         {
             public BrightnessSnapshot(double averageLuminance, int sampleCount)
@@ -76,6 +81,13 @@ namespace NeeView
         public int PostFirstFramePresentedCount => _postFirstFramePresentedCount;
 
         public bool HasFirstFramePresentedForCurrentRequest => _hasFirstFramePresentedForCurrentRequest;
+
+        public long PerfCreatedAt => _perfCreatedAt;
+
+        /// <summary>
+        /// CreateTarget で代わりの画像を作るのにかかったミリ秒。
+        /// </summary>
+        public double PerfFallbackImageMs => _perfFallbackImageMs;
 
         public HdrSwapChainImageContentControl(PageFrameElement source, ImageSource image, ViewContentSize contentSize, PageBackgroundSource backgroundSource, bool preferHdrPresentation, string? ultraHdrPayloadKey)
             : base(source, image, contentSize, backgroundSource)
@@ -102,7 +114,9 @@ namespace NeeView
             _viewbox = viewbox;
             Trace.WriteLine($"HDRDBG: HdrSwapChainImageContentControl.CreateTarget size={bitmap.PixelWidth}x{bitmap.PixelHeight}, format={bitmap.Format}, viewbox={viewbox}, preferHdr={initialPreferHdrPresentation}, hdrSource={isHdrSource}");
 
+            var perfFallbackStart = HdrPerfLog.Now;
             var transitionFallbackImage = CreateFallbackImageSource(bitmap);
+            _perfFallbackImageMs = HdrPerfLog.Since(perfFallbackStart);
 
             _fallbackRectangle = new Rectangle()
             {
@@ -117,6 +131,8 @@ namespace NeeView
             };
 
             _host = new HdrSwapChainHost();
+            // CreateTarget は派生クラスのコンストラクタより先に呼ばれ、_instanceId はまだ入っていない。
+            _host.PerfOwnerId = RuntimeHelpers.GetHashCode(this);
             _host.Visibility = Visibility.Hidden;
             LogVisualStateTransition("CreateTarget");
             _host.FramePresented += (_, e) =>
@@ -367,6 +383,7 @@ namespace NeeView
                 if (!_isReadyForDisplayRaised)
                 {
                     _isReadyForDisplayRaised = true;
+                    HdrPerfLog.Write($"ctrl={_instanceId} ready sinceCreate={HdrPerfLog.Since(_perfCreatedAt):0.0} presented={_currentFramePresentedCount}");
                     ReadyForDisplay?.Invoke(this, EventArgs.Empty);
                 }
                 return;

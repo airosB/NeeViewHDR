@@ -209,6 +209,17 @@ namespace NeeView.PageFrames
             OnPropertyChanged(nameof(IsHdrDisplayEnabled));
             OnPropertyChanged(nameof(IsReadyToPageMove));
             UpdatePageChangeType();
+
+            // 起動後に HDR 表示をオンにしたときも、最初の画像を待たずに準備を始める。
+            // オフにしたときは、持ち続けていたデバイスを捨てる。
+            if (_config.Image.Standard.IsHdrDisplayEnabled)
+            {
+                HdrSwapChainHost.Prewarm();
+            }
+            else
+            {
+                HdrSwapChainHost.ReleaseRetainedDeviceIfUnused();
+            }
         }
 
         private void BookConfig_PropertyChanged(object? sender, PropertyChangedEventArgs e)

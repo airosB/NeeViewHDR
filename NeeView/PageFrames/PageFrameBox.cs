@@ -808,6 +808,12 @@ namespace NeeView.PageFrames
             var next = _containers.EnsureLatestContainerNode(position, direction, CreateContainerNodeOptions.None);
             if (next is null) return;
 
+            if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+            {
+                var nextState = (next.Value.Content as PageFrameContent)?.GetViewContentState();
+                HdrPerfLog.Write($"move next={next.Value.FrameRange} state={nextState?.ToString() ?? "none"} stable={next.Value.IsStable}");
+            }
+
             // 現在の遅延コンテナを削除
             _containers.RemoveContainers(e => e != next && !e.Value.IsStable);
 
@@ -868,6 +874,10 @@ namespace NeeView.PageFrames
 
             _context.SetAutoStretchTarget(next.Value.FrameRange);
             _selected.Set(next, true);
+            if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+            {
+                HdrPerfLog.Write($"move-done next={next.Value.FrameRange}");
+            }
 
             _layout.Layout();
             _layout.Flush();

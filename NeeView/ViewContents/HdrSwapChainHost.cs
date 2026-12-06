@@ -7,6 +7,7 @@ using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
@@ -67,6 +68,11 @@ namespace NeeView
         private static ID3D11Device? _sharedDevice;
         private static ID3D11DeviceContext? _sharedContext;
         private static int _sharedDeviceRefCount;
+        // _sharedShaderPipeline と _isSharedDeviceRetained は _sharedDeviceLock の中で読み書きする。
+        // _prewarmStarted は Interlocked で読み書きする。
+        private static SharedShaderPipeline? _sharedShaderPipeline;
+        private static bool _isSharedDeviceRetained;
+        private static int _prewarmStarted;
 
         // スワップチェーンを載せる子ウィンドウ。WPF の描画先 (HwndSource) にはしない。
         // HwndSource にすると WPF 自身の描画面が同じウィンドウに作られ、大きくズームしたときに
@@ -88,6 +94,13 @@ namespace NeeView
         private Int32Rect? _currentSourceRect;
         private string _lastUploadMode = "none";
         private string _lastUploadCacheInfo = "n/a";
+
+        // 所要時間の計測（HDRPERF）に使う。
+        private const int PerfPresentLogLimit = 3;
+        private readonly long _perfCreatedAt = HdrPerfLog.Now;
+        private double _perfShaderCompileMs;
+        private int _perfPresentCount;
+        private bool _isPerfShownLogged;
 
         private ID3D11VertexShader? _vertexShader;
         private ID3D11PixelShader? _pixelShader;
@@ -311,6 +324,11 @@ namespace NeeView
             public Vector4 GainParams1;
         }
 
+        /// <summary>
+        /// この子ウィンドウを持つコントロールの id。HDRPERF の行をコントロールごとにまとめるのに使う。
+        /// </summary>
+        public int PerfOwnerId { get; set; }
+
         public HdrSwapChainHost()
         {
             // マウスとキーボードの操作は、下にある WPF の要素で受け取る。
@@ -344,6 +362,7 @@ namespace NeeView
         protected override HandleRef BuildWindowCore(HandleRef hwndParent)
         {
             Trace.WriteLine($"HDRDBG: BuildWindowCore actual={ActualWidth:0.##}x{ActualHeight:0.##}, parent=0x{hwndParent.Handle.ToInt64():X}");
+            var perfStart = HdrPerfLog.Now;
             EnsureHostWindowClass();
 
             // 大きさは表示位置の計算後に決めるので、最初は 0x0 で作る。
@@ -374,9 +393,17 @@ namespace NeeView
             _hasBeenShown = false;
             _isAwaitingFirstShow = true;
             _liveHosts.Add(this);
+            var perfWindow = HdrPerfLog.Now;
             InitializeDevice();
+            var perfDevice = HdrPerfLog.Now;
             InitializeShaderPipeline();
+            var perfShader = HdrPerfLog.Now;
             Trace.WriteLine($"HDRDBG: BuildWindowCore completed hwnd=0x{_hwnd.ToInt64():X}, shaderAvailable={_isShaderPipelineAvailable}");
+            HdrPerfLog.Write(
+                $"ctrl={PerfOwnerId} build-window sinceCreate={HdrPerfLog.Ms(_perfCreatedAt, perfStart):0.0} " +
+                $"window={HdrPerfLog.Ms(perfStart, perfWindow):0.0} device={HdrPerfLog.Ms(perfWindow, perfDevice):0.0} " +
+                $"shader={HdrPerfLog.Ms(perfDevice, perfShader):0.0} compile={_perfShaderCompileMs:0.0} " +
+                $"total={HdrPerfLog.Ms(perfStart, perfShader):0.0}");
 
             if (_currentBitmap is not null)
             {
@@ -692,6 +719,12 @@ namespace NeeView
                 return;
             }
 
+            if (!_isPerfShownLogged)
+            {
+                _isPerfShownLogged = true;
+                HdrPerfLog.Write($"ctrl={PerfOwnerId} shown sinceCreate={HdrPerfLog.Since(_perfCreatedAt):0.0} held={_heldHost?.PerfOwnerId ?? 0}");
+            }
+
             _hasBeenShown = true;
             _isAwaitingFirstShow = false;
             _lastShownHost = this;
@@ -821,6 +854,7 @@ namespace NeeView
             var heldRect = _appliedWindowRect;
             var hwnd = _hwnd;
             Trace.WriteLine($"HDRHOLD: release reason={reason}, hwnd=0x{hwnd.ToInt64():X}, frames={_holdFrames}, finalRelease={_isFinalReleasePending}");
+            HdrPerfLog.Write($"ctrl={PerfOwnerId} hold-release reason={reason} frames={_holdFrames}");
 
             if (_isFinalReleasePending)
             {
@@ -1425,6 +1459,7 @@ namespace NeeView
             try
             {
                 var watch = Stopwatch.StartNew();
+                var perfStart = HdrPerfLog.Now;
                 var bitmap = _currentBitmap;
                 if (bitmap is null || _hwnd == IntPtr.Zero || _device is null || _context is null)
                 {
@@ -1444,6 +1479,7 @@ namespace NeeView
                 }
 
                 EnsureSourceTexture(bitmap);
+                var perfTexture = HdrPerfLog.Now;
                 if (_sourceTexture is null)
                 {
                     return;
@@ -1475,7 +1511,10 @@ namespace NeeView
                     return;
                 }
 
+                var perfSwapChainStart = HdrPerfLog.Now;
+                var swapChainBefore = _swapChain;
                 EnsureSwapChain(Math.Max(1, geometry.Window.Width), Math.Max(1, geometry.Window.Height), geometry.ClipWidth, geometry.ClipHeight);
+                var perfSwapChainEnd = HdrPerfLog.Now;
                 if (_swapChain is null)
                 {
                     Trace.WriteLine("HDRDBG: PresentCurrentBitmap aborted because swapchain is null after EnsureSwapChain.");
@@ -1512,14 +1551,27 @@ namespace NeeView
                     renderPath = "copy-fallback";
                 }
 
+                var perfRendered = HdrPerfLog.Now;
                 LogRenderPathTransition(renderPath, outputWidth, outputHeight, sourceRect);
                 LogAspectDiagnostics(bitmap, sourceRect, outputWidth, outputHeight);
 
                 // ウィンドウを先に正しい大きさにしてから Present する。
                 // 先に Present すると、その絵は動かす前の大きさ（最初は 0x0）のウィンドウに向けたものになり、
                 // 大きくなったウィンドウには次の Present まで中身が無く、黒く見えてしまう。
+                var perfPresentStart = HdrPerfLog.Now;
                 ApplyWindowRect(geometry);
                 _swapChain.Present((uint)syncInterval, PresentFlags.None);
+                var perfPresented = HdrPerfLog.Now;
+                if (_perfPresentCount < PerfPresentLogLimit)
+                {
+                    _perfPresentCount++;
+                    HdrPerfLog.Write(
+                        $"ctrl={PerfOwnerId} present n={_perfPresentCount} sinceCreate={HdrPerfLog.Ms(_perfCreatedAt, perfStart):0.0} " +
+                        $"texture={HdrPerfLog.Ms(perfStart, perfTexture):0.0} upload={_lastUploadMode} " +
+                        $"swapchain={HdrPerfLog.Ms(perfSwapChainStart, perfSwapChainEnd):0.0} swapchainCreated={!ReferenceEquals(swapChainBefore, _swapChain)} " +
+                        $"render={HdrPerfLog.Ms(perfSwapChainEnd, perfRendered):0.0} present={HdrPerfLog.Ms(perfPresentStart, perfPresented):0.0} " +
+                        $"total={HdrPerfLog.Ms(perfStart, perfPresented):0.0} path={renderPath}");
+                }
                 _hasPresentedAnyFrame = true;
                 NotifyFrameMaybeShown();
                 _deferredPresentRetryCount = 0;
@@ -1844,6 +1896,7 @@ namespace NeeView
         private void InitializeShaderPipeline()
         {
             _isShaderPipelineAvailable = false;
+            _perfShaderCompileMs = 0.0;
 
             if (!EnableExperimentalShaderPath)
             {
@@ -1856,6 +1909,67 @@ namespace NeeView
                 return;
             }
 
+            // シェーダーとサンプラーは全ホストで共有する。定数バッファは描画ごとに中身を書き換えるので、ホストごとに持つ。
+            var shared = GetOrCreateSharedShaderPipeline(_device, out _perfShaderCompileMs);
+            if (shared is null)
+            {
+                return;
+            }
+
+            try
+            {
+                _vertexShader = shared.VertexShader;
+                _pixelShader = shared.PixelShader;
+                _samplerState = shared.SamplerState;
+
+                var constantBufferDesc = new BufferDescription(
+                    (uint)Marshal.SizeOf<PixelShaderConstants>(),
+                    BindFlags.ConstantBuffer,
+                    ResourceUsage.Default,
+                    CpuAccessFlags.None,
+                    ResourceOptionFlags.None,
+                    0);
+                _pixelConstantBuffer = _device.CreateBuffer(constantBufferDesc, (SubresourceData?)null);
+
+                _isShaderPipelineAvailable = _pixelConstantBuffer is not null;
+                Trace.WriteLine($"HDR: Shader pipeline initialization result={_isShaderPipelineAvailable}, sharedCompiled={_perfShaderCompileMs > 0.0}");
+            }
+            catch (Exception ex)
+            {
+                _isShaderPipelineAvailable = false;
+                Trace.WriteLine($"HDR: Shader pipeline initialization failed. {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 共有のシェーダーを返す。まだ無ければ、ここでコンパイルして作る。
+        /// compileMs には、今回コンパイルしたときだけその時間が入る（作り済みなら 0）。
+        /// </summary>
+        private static SharedShaderPipeline? GetOrCreateSharedShaderPipeline(ID3D11Device device, out double compileMs)
+        {
+            compileMs = 0.0;
+            lock (_sharedDeviceLock)
+            {
+                // 共有のシェーダーは共有のデバイスで作ったものだけを使い回す。
+                if (!ReferenceEquals(device, _sharedDevice))
+                {
+                    Trace.WriteLine("HDR: Shader pipeline skipped because the device is not the shared device.");
+                    return null;
+                }
+
+                if (_sharedShaderPipeline is null)
+                {
+                    var start = HdrPerfLog.Now;
+                    _sharedShaderPipeline = CreateSharedShaderPipeline(device);
+                    compileMs = HdrPerfLog.Since(start);
+                }
+
+                return _sharedShaderPipeline;
+            }
+        }
+
+        private static SharedShaderPipeline? CreateSharedShaderPipeline(ID3D11Device device)
+        {
             const string vertexShaderSource = @"
 struct PS_INPUT
 {
@@ -1992,35 +2106,57 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     return sampled;
 }";
 
+            ID3D11VertexShader? vertexShader = null;
+            ID3D11PixelShader? pixelShader = null;
+            ID3D11SamplerState? samplerState = null;
             try
             {
                 var vsByteCode = Compiler.Compile(vertexShaderSource, "main", "HdrSwapChainHost_VS", "vs_5_0", ShaderFlags.OptimizationLevel3, EffectFlags.None).ToArray();
                 var psByteCode = Compiler.Compile(pixelShaderSource, "main", "HdrSwapChainHost_PS", "ps_5_0", ShaderFlags.OptimizationLevel3, EffectFlags.None).ToArray();
 
-                _vertexShader = _device.CreateVertexShader(vsByteCode, null);
-                _pixelShader = _device.CreatePixelShader(psByteCode, null);
+                vertexShader = device.CreateVertexShader(vsByteCode, null);
+                pixelShader = device.CreatePixelShader(psByteCode, null);
+                samplerState = device.CreateSamplerState(SamplerDescription.LinearClamp);
 
-                var constantBufferDesc = new BufferDescription(
-                    (uint)Marshal.SizeOf<PixelShaderConstants>(),
-                    BindFlags.ConstantBuffer,
-                    ResourceUsage.Default,
-                    CpuAccessFlags.None,
-                    ResourceOptionFlags.None,
-                    0);
-                _pixelConstantBuffer = _device.CreateBuffer(constantBufferDesc, (SubresourceData?)null);
-                _samplerState = _device.CreateSamplerState(SamplerDescription.LinearClamp);
+                if (vertexShader is null || pixelShader is null || samplerState is null)
+                {
+                    throw new InvalidOperationException("Shader object creation returned null.");
+                }
 
-                _isShaderPipelineAvailable = _vertexShader is not null
-                    && _pixelShader is not null
-                    && _pixelConstantBuffer is not null
-                    && _samplerState is not null;
-
-                Trace.WriteLine($"HDR: Shader pipeline initialization result={_isShaderPipelineAvailable}");
+                Trace.WriteLine("HDR: Shared shader pipeline created.");
+                return new SharedShaderPipeline(vertexShader, pixelShader, samplerState);
             }
             catch (Exception ex)
             {
-                _isShaderPipelineAvailable = false;
-                Trace.WriteLine($"HDR: Shader pipeline initialization failed. {ex.Message}");
+                vertexShader?.Dispose();
+                pixelShader?.Dispose();
+                samplerState?.Dispose();
+                Trace.WriteLine($"HDR: Shared shader pipeline creation failed. {ex.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 全ホストで共有するシェーダーとサンプラー。共有のデバイスと一緒に作り、一緒に捨てる。
+        /// </summary>
+        private sealed class SharedShaderPipeline : IDisposable
+        {
+            public SharedShaderPipeline(ID3D11VertexShader vertexShader, ID3D11PixelShader pixelShader, ID3D11SamplerState samplerState)
+            {
+                VertexShader = vertexShader;
+                PixelShader = pixelShader;
+                SamplerState = samplerState;
+            }
+
+            public ID3D11VertexShader VertexShader { get; }
+            public ID3D11PixelShader PixelShader { get; }
+            public ID3D11SamplerState SamplerState { get; }
+
+            public void Dispose()
+            {
+                VertexShader.Dispose();
+                PixelShader.Dispose();
+                SamplerState.Dispose();
             }
         }
 
@@ -2639,35 +2775,95 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         {
             lock (_sharedDeviceLock)
             {
-                if (_sharedDevice is null || _sharedContext is null)
+                if (!TryEnsureSharedDevice())
                 {
-                    ID3D11Device? device;
-                    ID3D11DeviceContext? context;
-                    var result = D3D11CreateDevice(
-                        null,
-                        DriverType.Hardware,
-                        DeviceCreationFlags.BgraSupport,
-                        Array.Empty<FeatureLevel>(),
-                        out device,
-                        out context);
-
-                    if (result.Failure || device is null || context is null)
-                    {
-                        device?.Dispose();
-                        context?.Dispose();
-                        _device = null;
-                        _context = null;
-                        return;
-                    }
-
-                    _sharedDevice = device;
-                    _sharedContext = context;
+                    _device = null;
+                    _context = null;
+                    return;
                 }
 
                 _sharedDeviceRefCount++;
                 _device = _sharedDevice;
                 _context = _sharedContext;
             }
+        }
+
+        /// <summary>
+        /// 共有のデバイスが無ければ作る。_sharedDeviceLock の中で呼ぶ。
+        /// </summary>
+        private static bool TryEnsureSharedDevice()
+        {
+            if (_sharedDevice is not null && _sharedContext is not null)
+            {
+                return true;
+            }
+
+            var result = D3D11CreateDevice(
+                null,
+                DriverType.Hardware,
+                DeviceCreationFlags.BgraSupport,
+                Array.Empty<FeatureLevel>(),
+                out ID3D11Device? device,
+                out ID3D11DeviceContext? context);
+
+            if (result.Failure || device is null || context is null)
+            {
+                device?.Dispose();
+                context?.Dispose();
+                Trace.WriteLine($"HDR: Shared device creation failed. result={result}");
+                return false;
+            }
+
+            _sharedDevice = device;
+            _sharedContext = context;
+            return true;
+        }
+
+        /// <summary>
+        /// HDR 表示で最初の画像を出す前に、共有のデバイスとシェーダーを別のスレッドで作っておく。
+        /// 起動時の確認から引き継いだデバイスがあれば、それを使う。
+        /// 1 回だけ動く（ReleaseRetainedDeviceIfUnused のあとは、また動く）。
+        /// 作ったデバイスは、子ウィンドウが無くなっても、ReleaseRetainedDeviceIfUnused を呼ぶまで捨てずに持っておく。
+        /// </summary>
+        public static void Prewarm()
+        {
+            if (Interlocked.Exchange(ref _prewarmStarted, 1) != 0)
+            {
+                return;
+            }
+
+            Task.Run(() =>
+            {
+                try
+                {
+                    var start = HdrPerfLog.Now;
+                    double deviceMs;
+                    var compileMs = 0.0;
+                    ID3D11Device? device;
+                    lock (_sharedDeviceLock)
+                    {
+                        _isSharedDeviceRetained = true;
+                        var deviceStart = HdrPerfLog.Now;
+                        if (!TryEnsureSharedDevice())
+                        {
+                            return;
+                        }
+                        deviceMs = HdrPerfLog.Since(deviceStart);
+                        device = _sharedDevice;
+                    }
+
+                    if (EnableExperimentalShaderPath && device is not null)
+                    {
+                        GetOrCreateSharedShaderPipeline(device, out compileMs);
+                    }
+
+                    HdrPerfLog.Write($"prewarm device={deviceMs:0.0} shader={compileMs:0.0} total={HdrPerfLog.Since(start):0.0}");
+                }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine($"HDR: Prewarm failed. {ex.Message}");
+                }
+            });
         }
 
         private void ReleaseDevice()
@@ -2693,11 +2889,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
             _pixelConstantBuffer?.Dispose();
             _pixelConstantBuffer = null;
-            _vertexShader?.Dispose();
+            // シェーダーとサンプラーは共有なので、ここでは参照を外すだけにする。捨てるのは共有のデバイスと一緒。
             _vertexShader = null;
-            _pixelShader?.Dispose();
             _pixelShader = null;
-            _samplerState?.Dispose();
             _samplerState = null;
             _isShaderPipelineAvailable = false;
             _isShaderRenderLogged = false;
@@ -2723,12 +2917,64 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 _context = null;
                 _device = null;
 
-                if (_sharedDeviceRefCount == 0)
+                // 前もって作っておいたデバイスは、次の画像ですぐ使えるよう捨てずに残す。
+                if (_sharedDeviceRefCount == 0 && !_isSharedDeviceRetained)
                 {
-                    _sharedContext?.Dispose();
-                    _sharedContext = null;
-                    _sharedDevice?.Dispose();
-                    _sharedDevice = null;
+                    DisposeSharedDevice();
+                }
+            }
+        }
+
+        /// <summary>
+        /// 共有のデバイスと、それで作った共有のシェーダーを捨てる。_sharedDeviceLock の中で呼ぶ。
+        /// </summary>
+        private static void DisposeSharedDevice()
+        {
+            _sharedShaderPipeline?.Dispose();
+            _sharedShaderPipeline = null;
+            _sharedContext?.Dispose();
+            _sharedContext = null;
+            _sharedDevice?.Dispose();
+            _sharedDevice = null;
+        }
+
+        /// <summary>
+        /// 起動時の確認（TrueHdrPresentationProbe）で作ったデバイスを、共有のデバイスとして引き継ぐ。
+        /// 引き継いだら true を返す。そのときデバイスを捨てるのはこちらの役目になる。
+        /// 起動が終わるまでは捨てずに持ち、HDR 表示を使うかどうかは ReleaseRetainedDeviceIfUnused で決める。
+        /// </summary>
+        public static bool TryAdoptDevice(ID3D11Device device, ID3D11DeviceContext context)
+        {
+            lock (_sharedDeviceLock)
+            {
+                if (_sharedDevice is not null)
+                {
+                    return false;
+                }
+
+                _sharedDevice = device;
+                _sharedContext = context;
+                _isSharedDeviceRetained = true;
+                Trace.WriteLine("HDR: Adopted the probe device as the shared device.");
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// HDR 表示を使わないときに呼ぶ。持ち続けていた共有のデバイスを、使っている子ウィンドウが無ければ捨てる。
+        /// 使っている子ウィンドウがあれば、最後の 1 つが無くなったときに捨てる。
+        /// </summary>
+        public static void ReleaseRetainedDeviceIfUnused()
+        {
+            lock (_sharedDeviceLock)
+            {
+                _isSharedDeviceRetained = false;
+                // また HDR 表示をオンにしたときに、もう一度準備できるようにする。
+                Interlocked.Exchange(ref _prewarmStarted, 0);
+                if (_sharedDeviceRefCount == 0 && _sharedDevice is not null)
+                {
+                    DisposeSharedDevice();
+                    Trace.WriteLine("HDR: Released the retained shared device because HDR display is disabled.");
                 }
             }
         }

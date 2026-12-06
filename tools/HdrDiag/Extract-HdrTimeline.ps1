@@ -28,6 +28,7 @@ param(
         'DeferredPresent give up',
         'HDRPATH:',
         'HDRHOLD:',
+        'HDRPERF:',
         'HDRCHK:',
         'fit-viewport',
         'PresentCurrentBitmap done',

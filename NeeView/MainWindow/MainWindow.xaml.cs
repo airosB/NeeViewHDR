@@ -564,6 +564,17 @@ namespace NeeView
             StartupLog.Finish();
             Trace.WriteLine("App.MainWindow.ContentRendered Done");
 
+            // 起動が終わったら、最初の HDR 画像を待たずに HDR 表示の準備（デバイスとシェーダーの作成）を始める。
+            // HDR 表示を使わないなら、起動時の確認から引き継いだデバイスを捨てる。
+            if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+            {
+                HdrSwapChainHost.Prewarm();
+            }
+            else
+            {
+                HdrSwapChainHost.ReleaseRetainedDeviceIfUnused();
+            }
+
             // 初回起動ダイアログ
             if (!Config.Current.System.IsLoadedSettings)
             {

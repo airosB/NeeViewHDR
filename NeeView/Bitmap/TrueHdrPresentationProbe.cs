@@ -78,7 +78,17 @@ namespace NeeView
                 }
 
                 var detail = $"f16RT={supportsFloat16}, bgraRT={supportsBgra8}, p3Hint={supportsP3}, hdr10Hint={supportsHdr10}";
-                return new TrueHdrPresentationCapability(true, supportsFloat16, supportsBgra8, supportsP3, supportsHdr10, detail);
+                var capability = new TrueHdrPresentationCapability(true, supportsFloat16, supportsBgra8, supportsP3, supportsHdr10, detail);
+
+                // HDR 表示で使えるデバイスなら捨てずに引き継ぎ、あとで作り直す手間を省く。
+                // 引き継いだあとは HdrSwapChainHost が捨てるので、ここでは捨てない。
+                if (capability.IsReadyForSwapChainPath && context is not null && HdrSwapChainHost.TryAdoptDevice(device, context))
+                {
+                    device = null;
+                    context = null;
+                }
+
+                return capability;
             }
             catch (Exception ex)
             {

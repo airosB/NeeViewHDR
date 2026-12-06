@@ -137,7 +137,10 @@ namespace NeeView
                 else if (useTrueHdrSwapChain)
                 {
                     Trace.WriteLine("HDR: Use true HDR swap-chain presentation path.");
-                    nextControl = new HdrSwapChainImageContentControl(_viewContent.Element, presentationImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource, true, payloadKey);
+                    var perfStart = HdrPerfLog.Now;
+                    var hdrControl = new HdrSwapChainImageContentControl(_viewContent.Element, presentationImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource, true, payloadKey);
+                    HdrPerfLog.Write($"ctrl={RuntimeHelpers.GetHashCode(hdrControl)} create ctor={HdrPerfLog.Since(perfStart):0.0} fallbackImage={hdrControl.PerfFallbackImageMs:0.0} prev={oldControl?.GetType().Name ?? "null"} size={presentBitmap?.PixelWidth ?? 0}x{presentBitmap?.PixelHeight ?? 0} page={_viewContent.Page}");
+                    nextControl = hdrControl;
                 }
                 else
                 {
@@ -274,6 +277,7 @@ namespace NeeView
 
                 Trace.WriteLine($"HDRDBG: HDR transition committed reason={reason}, next={RuntimeHelpers.GetHashCode(nextControl)}, postFirst={nextControl.PostFirstFramePresentedCount}, generation={generationId}, latest={_latestHdrTransitionGeneration}, visible={_visibleHdrTransitionGeneration}, sid={_strategyId}, container={containerState.StateText}");
                 Trace.WriteLine($"HDRGEN: sid={_strategyId}, committed generation={generationId}, latest={_latestHdrTransitionGeneration}, visible={_visibleHdrTransitionGeneration}, selected={containerState.IsSelected}, activityVisible={containerState.IsVisible}");
+                HdrPerfLog.Write($"ctrl={RuntimeHelpers.GetHashCode(nextControl)} committed sinceCreate={HdrPerfLog.Since(nextControl.PerfCreatedAt):0.0} reason={reason}");
                 ReleaseTransitionResources();
             }
 
