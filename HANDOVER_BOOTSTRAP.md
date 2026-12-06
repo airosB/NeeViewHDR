@@ -8,14 +8,13 @@
 - 以下の「現状実装の読み順」「ログ計測の埋め込みマップ」の行番号（`#L333` など）は 2026-11-30 時点のもので、`HdrSwapChainHost.cs` はその後大きく変わっている。行番号ではなくログの文字列（`HDRDBG:`、`HDRHOLD:` など）で検索すること。
 - 子ウィンドウの引き継ぎのログは `HDRHOLD:`。デバッグスイッチに `NEEVIEW_HDR_PARENT_KEEP_CLIPCHILDREN`（親ウィンドウの `WS_CLIPCHILDREN` を外さない）が加わった。
 
-## 2026-11-30 現在の開始順（必須）
-1. [HDR_DEBUG_HANDOFF_2026-11-30.md](HDR_DEBUG_HANDOFF_2026-11-30.md) を最初に読む。
-2. 次に [HANDOVER.md](HANDOVER.md) を読んで方針制約を確認する。
-3. その後に本ファイルの実行手順へ進む。
+## 開始順（必須）
+1. [HANDOVER.md](HANDOVER.md) の「2026-12-03」の節を読んで、現在の状態と方針制約を確認する。
+2. その後に本ファイルの実行手順へ進む。
 
 この順序を守る理由:
 1. 既存方針（watchdog非強制、previousOverlay不採用）を壊さずに継続するため。
-2. 「SDRフォールバックのアスペクト比崩れ」は解決済み。残P1（ベース先出し抑制、Host/Fallback連続性）が次の焦点であり、調査起点が更新されているため。
+2. P0・P1 は完了扱いで、残りは HANDOVER.md の「既知の制限」と P2 のため。
 
 ## 受け入れ前提（最重要）
 1. 品質優先: 未準備フレームを見せない。
@@ -140,6 +139,10 @@ powershell -ExecutionPolicy Bypass -File .\tools\HdrDiag\Extract-HdrTimeline.ps1
 - キー: "HDRPATH: mode=shader-ultrahdr|shader-scrgb|copy-fallback"
 6. 世代追跡の破綻がないか
 - キー: "HDRGEN: requested/ready/committed/invalidated-*", "watchdog-timeout", "forcedCommit=false"
+- 判定: `requested` があるのに `ready` が 0 なら、ReadyForDisplay に届いていない。`ready` があるのに `committed` が 0 なら、コミットを止める条件（非アクティブ、古い世代）を疑う。
+- ReadyForDisplay に届いていないときは、"HDRVIS: HDR-hold ready-host-only" と "HDRDBG: Reveal host in HDR-hold without fallback overlap" の件数を見る。0 件なら `OnCurrentFramePresented` 側の判定で止まっている可能性が高い。
+- "HDR transition committed reason=ready" が続けて 0 件になるなら、ReadyForDisplay がまれに出ない問題（HANDOVER.md「以前の再発報告」）の調査を再開する。
+- "HDRDBG: Suppress swapchain continuation for non-ready HDR source" が多いときは、HDR でない画像が混ざっているか、payload の準備ができる前に切り替えている。
 7. 非アクティブ系列の可視コミット抑止が効いているか
 - キー: "HDRGEN: ... inactive-commit-suppressed ..."
 8. HDR時にFade経路へ入っていないか
@@ -176,9 +179,8 @@ powershell -ExecutionPolicy Bypass -File .\tools\HdrDiag\Extract-HdrTimeline.ps1
 - 実装者は最初のPR説明に、上記チェックリスト結果とログ抜粋を必ず添付する。
 
 ## 次セッション向け実行指示（短縮版）
-1. [HDR_DEBUG_HANDOFF_2026-11-30.md](HDR_DEBUG_HANDOFF_2026-11-30.md) を読んで、最新再発の前提を同期する。
-2. [HANDOVER.md](HANDOVER.md) の進捗サマリを確認し、P0は完了扱いでP1を最優先にする。
-3. 実装順は「ベース先出し抑制」→「Host/Fallback可視連続性改善」を維持する。
-4. watchdogを表示強制に戻さない。未Ready世代を表示しない。HDR previousOverlay案は採用しない。
-5. 変更後に `dotnet build NeeView/NeeView.csproj -c Debug -nologo -v minimal` を実行する。
-6. 高速連打を再現後、`powershell -ExecutionPolicy Bypass -File .\\tools\\HdrDiag\\Extract-HdrTimeline.ps1` を実行し、サマリ値をPR説明へ添付する。
+1. [HANDOVER.md](HANDOVER.md) の「2026-12-03」の節と進捗サマリを確認する。P0・P1 は完了扱い。
+2. 子ウィンドウの引き継ぎ（`HDRHOLD`）と、親ウィンドウの `WS_CLIPCHILDREN` を外す処理を維持する。
+3. watchdogを表示強制に戻さない。未Ready世代を表示しない。HDR previousOverlay案は採用しない。
+4. 変更後に `dotnet build NeeView/NeeView.csproj -c Debug -nologo -v minimal` を実行する。
+5. 高速連打を再現後、`powershell -ExecutionPolicy Bypass -File .\\tools\\HdrDiag\\Extract-HdrTimeline.ps1` を実行し、サマリ値をPR説明へ添付する。

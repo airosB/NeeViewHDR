@@ -2,7 +2,6 @@
 
 ## 関連ドキュメント
 - 実装開始前の初期条件、ログ運用、再現手順、最初の着手順: [HANDOVER_BOOTSTRAP.md](HANDOVER_BOOTSTRAP.md)
-- 2026-11-30時点の即時引き継ぎパック（再現状況、ログ読解、作業指示文）: [HDR_DEBUG_HANDOFF_2026-11-30.md](HDR_DEBUG_HANDOFF_2026-11-30.md)
 
 ## 直近で実施済みの変更（2026-12-03）: 切り替え時の隙間をなくす（実機確認済み）
 
@@ -178,7 +177,7 @@ dotnet build NeeView/NeeView.csproj -c Debug -p:Platform=x64 -p:BuildProjectRefe
 ## 次エージェントへの最短指示（コピー用）
 以下をそのまま次エージェントへ渡すこと。
 
-1. この HANDOVER の「2026-12-03」の節を最初に読む。[HDR_DEBUG_HANDOFF_2026-11-30.md](HDR_DEBUG_HANDOFF_2026-11-30.md) は 2026-11-30 時点の経緯として読む。
+1. この HANDOVER の「2026-12-03」の節を最初に読む。
 2. 2026-12-03 までの変更はすべて実機確認済み。P1（ベース先出しの抑制、Host/Fallback の可視連続性）も、実機で問題が見えない状態になっている（「進捗サマリ」参照）。
 3. 高速 HDR+SDR 混在ナビゲーションを再現後、以下を実行して最新ログを再抽出する。
 	- `./tools/HdrDiag/Extract-HdrTimeline.ps1 | Tee-Object -FilePath artifacts/hdrdiag/_latest_extract_repro_agent_followup.txt`
