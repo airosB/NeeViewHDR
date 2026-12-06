@@ -228,7 +228,9 @@ namespace NeeView.PageFrames
         {
             // 表示対象から外れたタイミングでズーム・パンをリセットする。
             // 次に同じコンテナが再表示されるときはデフォルト状態になる。
-            if (!_activity.IsSelected)
+            // ブックを閉じたときはリセットしない。次のブックが表示されるまで画面に残るので、
+            // ここで位置を戻すと一瞬だけ中央に寄って見えてしまう。
+            if (!_activity.IsSelected && !_activity.IsClosed)
             {
                 _transform.ResetPerSlotTransform();
             }

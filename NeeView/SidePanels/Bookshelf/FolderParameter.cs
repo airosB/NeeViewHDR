@@ -76,8 +76,13 @@ namespace NeeView
 
         private void Load()
         {
-            var memento = FolderConfigCollection.Current.GetFolderParameter(new QueryPath(Path));
+            StartupLog.Mark("FolderParameter.Load begin");
+            var queryPath = new QueryPath(Path);
+            StartupLog.Mark("FolderParameter.Load: new QueryPath done");
+            var memento = FolderConfigCollection.Current.GetFolderParameter(queryPath);
+            StartupLog.Mark("FolderParameter.Load: GetFolderParameter done");
             Restore(memento);
+            StartupLog.Mark("FolderParameter.Load: Restore done");
 
             // NOTE: ver44 前はシード値が保存されていないので、Restore()でシード値が補正された場合は保存しなおす。
             if (_seed != memento.Seed)
@@ -152,9 +157,12 @@ namespace NeeView
 
             // プロパティで設定するとSave()されてしまうのを回避
             _folderOrder = FolderParameter.GetFolderOrder(_path, memento.FolderOrder);
+            StartupLog.Mark("FolderParameter.Restore: GetFolderOrder done");
             _isFolderRecursive = memento.IsFolderRecursive is null ? FolderConfigCollection.Current.GetDefaultFolderRecursive(new QueryPath(_path)) : memento.IsFolderRecursive.Value;
+            StartupLog.Mark("FolderParameter.Restore: IsFolderRecursive done");
             _seed = GenerateRandomSeed(_folderOrder, memento.Seed);
             OnPropertyChanged("");
+            StartupLog.Mark("FolderParameter.Restore: OnPropertyChanged done");
         }
 
         #endregion

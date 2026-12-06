@@ -109,12 +109,16 @@ namespace NeeView
         {
             var place = query.SimplePath ?? "<<root>>";
 
+            StartupLog.Mark($"FolderConfigCollection.GetFolderParameter begin: scheme={query.Scheme}");
             var config = GetFolderConfig(place);
+            StartupLog.Mark($"FolderConfigCollection.GetFolderParameter: GetFolderConfig done (found={config is not null})");
 
             if (config is null && query.Scheme == QueryScheme.File && FileIO.DirectoryExists(place))
             {
+                StartupLog.Mark("FolderConfigCollection.GetFolderParameter: DirectoryExists done");
                 // ファイルの古いパスを取得し、そのフォルダー設定取得を試みる
                 var oldPath = FileResolver.Current.GetOldPath(place, e => Folders.ContainsKey(e));
+                StartupLog.Mark("FolderConfigCollection.GetFolderParameter: FileResolver.GetOldPath done");
                 if (oldPath is not null)
                 {
                     RenameRecursive(oldPath, place);

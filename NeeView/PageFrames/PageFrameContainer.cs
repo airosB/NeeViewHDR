@@ -32,6 +32,15 @@ namespace NeeView.PageFrames
             get { return _isVisible; }
             set { SetProperty(ref _isVisible, value); }
         }
+
+        /// <summary>
+        /// ブックを閉じたかどうか
+        /// </summary>
+        /// <remarks>
+        /// 閉じたあとも、次のブックの最初のページが表示されるまでは画面に残る。
+        /// そのあいだは表示位置などを変えないための判断に使う。
+        /// </remarks>
+        public bool IsClosed { get; set; }
     }
 
 #if DEBUG

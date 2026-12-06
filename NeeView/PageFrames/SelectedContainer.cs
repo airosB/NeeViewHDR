@@ -45,6 +45,9 @@ namespace NeeView.PageFrames
             {
                 if (disposing)
                 {
+                    // ブックを閉じるときの選択解除。
+                    // 次のブックが表示されるまでは画面に残るので、閉じたことを先に知らせておく。
+                    _node.Value.Activity.IsClosed = true;
                     Detach();
                     _containers.CollectionChanging -= Containers_CollectionChanged;
                 }
