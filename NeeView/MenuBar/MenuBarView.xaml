@@ -65,6 +65,25 @@
                 <ContentControl x:Name="MainMenuJoint" Content="{Binding MainMenu}" IsTabStop="False" VerticalAlignment="Center" WindowChrome.IsHitTestVisibleInChrome="False"
                         Margin="4,0,0,0">
                 </ContentControl>
+                <Border x:Name="HdrIndicator" VerticalAlignment="Center" Margin="4,0,2,0" Padding="4,0" CornerRadius="2" BorderThickness="1">
+                    <Border.Style>
+                        <Style TargetType="Border">
+                            <Setter Property="Background" Value="Transparent" />
+                            <Setter Property="BorderBrush" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=local:MenuBarView}}" />
+                            <Setter Property="TextElement.Foreground" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=local:MenuBarView}}" />
+                            <Setter Property="Opacity" Value="0.4" />
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding Config.Image.Standard.IsHdrDisplayEnabled}" Value="True">
+                                    <Setter Property="Background" Value="{DynamicResource Control.Accent}" />
+                                    <Setter Property="BorderBrush" Value="{DynamicResource Control.Accent}" />
+                                    <Setter Property="TextElement.Foreground" Value="{DynamicResource Control.AccentText}" />
+                                    <Setter Property="Opacity" Value="1.0" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Border.Style>
+                    <TextBlock Text="HDR" FontSize="11" FontWeight="Bold" VerticalAlignment="Center" />
+                </Border>
                 <Image Source="{StaticResource ic_play_allow_24px}" Width="24" Height="24" VerticalAlignment="Center" Visibility="{Binding SlideShow.IsPlaying, Converter={StaticResource BooleanToVisibilityConverter}}"/>
                 <TextBlock x:Name="MenuTitle" Text="{Binding WindowTitle.Title}" VerticalAlignment="Center" HorizontalAlignment="Left" Margin="5,0"
                         FontSize="{DynamicResource MenuFontSize}" 
