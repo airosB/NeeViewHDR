@@ -28,6 +28,8 @@ param(
         'DeferredPresent give up',
         'HDRPATH:',
         'HDRHOLD:',
+        'HDRTRACE:',
+        'HDROUT:',
         'HDRPERF:',
         'HDRCHK:',
         'fit-viewport',

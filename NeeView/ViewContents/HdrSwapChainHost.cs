@@ -343,6 +343,12 @@ namespace NeeView
         {
             Trace.WriteLine($"HDRHOLD: visible-changed hwnd=0x{_hwnd.ToInt64():X}, visible={IsVisible}, shown={_hasBeenShown}, latest={ReferenceEquals(_lastShownHost, this)}, held={_isHeld}");
 
+            // 表示中の子ウィンドウのコンテナが隠れたときが、切り替えの始まりになる。
+            if (!IsVisible && _hasBeenShown && _hwnd != IntPtr.Zero)
+            {
+                StartTransitionTrace("visible-false", this);
+            }
+
             if (!IsVisible || _disposed)
             {
                 return;
@@ -384,6 +390,10 @@ namespace NeeView
 
             _hwnd = hwnd;
             _parentHwnd = hwndParent.Handle;
+
+            // 新しい子ウィンドウは、重なり順のいちばん下に置く。
+            // 絵が画面に出るまでは中身が無く黒く見えるので、表示中の子ウィンドウの上に来ないようにする。
+            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
             if (IsParentClipChildrenDisabled)
             {
                 DisableParentClipChildren(hwndParent.Handle);
@@ -393,6 +403,8 @@ namespace NeeView
             _hasBeenShown = false;
             _isAwaitingFirstShow = true;
             _liveHosts.Add(this);
+            StartTransitionTrace("build-window", this);
+            HdrOutputProbe.EnsureStarted(hwndParent.Handle);
             var perfWindow = HdrPerfLog.Now;
             InitializeDevice();
             var perfDevice = HdrPerfLog.Now;
@@ -425,6 +437,14 @@ namespace NeeView
                 _isFinalReleasePending = true;
                 StopGeometryTracking();
                 Trace.WriteLine($"HDRHOLD: destroy deferred hwnd=0x{hwnd.Handle.ToInt64():X}");
+                return;
+            }
+
+            // 切り替えの途中なら、隠れている子ウィンドウでも壊すのは切り替えが終わってからにする。
+            if (_isDestroyDeferred)
+            {
+                StopGeometryTracking();
+                EnqueueDeferredDestroy(this);
                 return;
             }
 
@@ -559,14 +579,25 @@ namespace NeeView
         // そこで、隠れようとした子ウィンドウはその位置で最後の絵のまま残し、
         // 次の子ウィンドウが絵を出してから隠す。
 
-        // 次の子ウィンドウが表示されてから、残した子ウィンドウを隠すまでのフレーム数
-        private const int HoldReleaseDelayFrames = 2;
+        // 待ち時間は、フレーム数ではなくミリ秒で決める。
+        // WPF の描画のフレームはモニターのリフレッシュレート（60Hz、160Hz など）で間隔が変わり、
+        // 処理が重なると数 ms おきに続けて来ることもあるので、フレーム数では画面の書き換えを待てない。
 
-        // 絵を出す前の子ウィンドウが無い状態がこのフレーム数続いたら隠す（次の画像が SDR のときなど）
-        private const int HoldNoPendingFrames = 4;
+        // 次の子ウィンドウの絵が画面に出たかを、DXGI のフレーム統計で確かめられないときに待つ時間
+        private const double HoldOnScreenFallbackMs = 50.0;
+
+        // フレーム統計で確かめられるときでも、Present からこれより長くは待たない。
+        // 記録される回は、どれも 45ms 以内に記録されていた。
+        // 記録されない回は、待っても（同じ絵をもう一度 Present しても）記録されなかったので、長く待たない。
+        private const double HoldOnScreenLimitMs = 60.0;
+
+        // 絵を出す前の子ウィンドウが無い状態がこの時間続いたら隠す（次の画像が SDR のときなど）
+        private const double HoldNoPendingMs = 34.0;
 
         // 残しておく長さの上限
-        private const int HoldMaxFrames = 90;
+        private const double HoldMaxMs = 600.0;
+
+        private static readonly IntPtr HWND_BOTTOM = new(1);
 
         private const uint SWP_HIDEWINDOW = 0x0080;
         private const uint SWP_NOREDRAW = 0x0008;
@@ -579,6 +610,10 @@ namespace NeeView
         // 戻したいときは NEEVIEW_HDR_PARENT_KEEP_CLIPCHILDREN=1 で付けたままにできる。
         // 一度外したら、HDR 表示をやめても元には戻さない。
         private static readonly bool IsParentClipChildrenDisabled = !IsSwitchEnabled("NEEVIEW_HDR_PARENT_KEEP_CLIPCHILDREN", "NeeView.HdrParentKeepClipChildren");
+
+        // 調査用。スワップチェーンに HDR10 のメタデータを設定しない。
+        // メタデータを受け取ったモニターが明るさを調整し直していないかを確かめるのに使う。
+        private static readonly bool IsHdr10MetadataSkipped = IsSwitchEnabled("NEEVIEW_HDR_SKIP_HDR10_METADATA", "NeeView.HdrSkipHdr10Metadata");
 
         private const int GWL_STYLE = -16;
         private const long WS_CLIPCHILDREN = 0x02000000;
@@ -621,14 +656,27 @@ namespace NeeView
         private static HdrSwapChainHost? _lastShownHost;
         private static bool _isHoldRenderingHooked;
         private static int _holdFrames;
-        private static int _holdNoPendingFrames;
-        private static int _holdReleaseCountdown;
-        private static string _holdReleaseCountdownReason = "next-shown";
+        private static long _holdStartedAt;
+
+        // 絵を出す前の子ウィンドウが無くなった時刻。0 のときは、絵を出す前の子ウィンドウがある。
+        private static long _holdNoPendingSince;
+
+        // 残している子ウィンドウを隠す前に、絵が画面に出るのを待っている子ウィンドウ
+        private static HdrSwapChainHost? _holdWaitHost;
+        private static string _holdWaitReason = "next-shown";
 
         private bool _isHeld;
         private bool _isFinalReleasePending;
         private bool _hasPresentedAnyFrame;
         private bool _hasBeenShown;
+
+        // 最後に Present した絵の番号（IDXGISwapChain.LastPresentCount）と、その時刻
+        private uint _lastPresentId;
+        private long _lastPresentAt;
+
+        // 最後に Present した絵が画面に出たことを、すでに確かめたか
+        private bool _isLastPresentOnScreen;
+
 
         // 新しい画像を受け取ってから、まだ一度も絵を出した状態で表示されていない
         private bool _isAwaitingFirstShow;
@@ -650,25 +698,27 @@ namespace NeeView
         {
             if (_isHeld || _disposed || _hwnd == IntPtr.Zero || _parentHwnd == IntPtr.Zero)
             {
+                TraceHoldRefused(reason, $"held={_isHeld} disposed={_disposed} hwndNull={_hwnd == IntPtr.Zero} parentNull={_parentHwnd == IntPtr.Zero}");
                 return false;
             }
 
             // 一度表示されて絵が見えている子ウィンドウだけを残す。
             if (!_hasBeenShown || !_hasPresentedAnyFrame || _swapChain is null)
             {
+                TraceHoldRefused(reason, $"shown={_hasBeenShown} presented={_hasPresentedAnyFrame} swapChainNull={_swapChain is null}");
                 return false;
             }
 
             if (_appliedWindowRect is not Int32Rect rect || rect.Width <= 0 || rect.Height <= 0 || !IsWindowVisible(_hwnd))
             {
+                TraceHoldRefused(reason, $"applied={FormatRect(_appliedWindowRect)} windowVisible={IsWindowVisible(_hwnd)}");
                 return false;
             }
 
             // あとから表示された子ウィンドウがすでに見えているときも、すぐには隠さない。
-            // Present が終わっても、DWM がその絵を画面に出すのは次の更新になるので、
-            // 同じフレームで隠すと、どちらの子ウィンドウも無い瞬間に親ウィンドウの古い絵が見えてしまう。
-            // このときは決まったフレーム数だけ残して隠す。
-            // 長く残すと、縦横の形が違うときに前の画像が新しい画像の外側にはみ出して見えてしまう。
+            // Present が終わっても、DWM がその絵を画面に出すのは次以降の画面の書き換えになる。
+            // その前に隠すと、まだ中身の出ていない新しい子ウィンドウが黒く見えてしまう。
+            // このときは、新しい子ウィンドウの絵が画面に出たのを確かめてから隠す。
             var newerShown = _lastShownHost is HdrSwapChainHost lastShown && !ReferenceEquals(lastShown, this) && lastShown.IsShowingFrame()
                 ? lastShown
                 : null;
@@ -682,17 +732,27 @@ namespace NeeView
             _isHeld = true;
             _heldHost = this;
             _holdFrames = 0;
-            _holdNoPendingFrames = 0;
-            _holdReleaseCountdown = 0;
+            _holdStartedAt = HdrPerfLog.Now;
+            _holdNoPendingSince = 0;
+            _holdWaitHost = null;
             StopGeometryTracking();
             Trace.WriteLine($"HDRHOLD: begin reason={reason}, hwnd=0x{_hwnd.ToInt64():X}, rect=({rect.X},{rect.Y},{rect.Width}x{rect.Height}), newerShown={newerShown is not null}");
 
+            // 残している子ウィンドウは、いちばん上に置く。
+            // 新しい子ウィンドウは、絵が画面に出るまで中身が無く黒く見えるので、その上に出さない。
+            // 新しい絵が画面に出たのを確かめてから、こちらを隠して下の新しい絵を見せる。
+            // すでにいちばん上なら、重なり順は触らない。表示中の子ウィンドウへの操作は少ないほうがよい。
+            if (GetWindow(_parentHwnd, GW_CHILD) != _hwnd)
+            {
+                SetWindowPos(_hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+            }
+
+            StartTransitionTrace($"hold-begin:{reason}", this);
+
             if (newerShown is not null)
             {
-                // 新しい子ウィンドウを上に出してから、決まったフレーム数のあとで隠す。
-                SetWindowPos(newerShown._hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
-                _holdReleaseCountdown = HoldReleaseDelayFrames;
-                _holdReleaseCountdownReason = "overlap";
+                _holdWaitHost = newerShown;
+                _holdWaitReason = "overlap";
             }
 
             if (!_isHoldRenderingHooked)
@@ -734,16 +794,79 @@ namespace NeeView
                 return;
             }
 
-            if (_holdReleaseCountdown <= 0)
+            if (_holdWaitHost is null)
             {
-                // 残している子ウィンドウより下にあると隠れてしまうので、いちばん上に出す。
-                SetWindowPos(_hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
-
-                // ShowWindowAsync による表示が反映されるのを待ってから隠す。
-                _holdReleaseCountdown = HoldReleaseDelayFrames;
-                _holdReleaseCountdownReason = "next-shown";
+                // 残している子ウィンドウの下で、この子ウィンドウの絵が画面に出るのを待ってから隠す。
+                // ここでは上に出さない。絵が画面に出る前に上に出すと、その形で黒く見えてしまう。
+                _holdWaitHost = this;
+                _holdWaitReason = "next-shown";
                 Trace.WriteLine($"HDRHOLD: next shown hwnd=0x{_hwnd.ToInt64():X}, held=0x{_heldHost._hwnd.ToInt64():X}, frames={_holdFrames}");
             }
+        }
+
+        /// <summary>
+        /// 最後に Present した絵が、画面に出たか。
+        /// DXGI のフレーム統計で確かめる。確かめられないときは、Present から一定の時間が過ぎたら出たものとみなす。
+        /// </summary>
+        /// <param name="how">判断の根拠（ログ用）</param>
+        private bool IsLastPresentOnScreen(out string how)
+        {
+            if (_isLastPresentOnScreen)
+            {
+                how = "known";
+                return true;
+            }
+
+            if (_swapChain is null || _lastPresentAt == 0)
+            {
+                how = "no-present";
+                return false;
+            }
+
+            var elapsed = HdrPerfLog.Since(_lastPresentAt);
+            string statsState;
+            try
+            {
+                var result = _swapChain.GetFrameStatistics(out var stats);
+                if (result.Success && stats.PresentCount <= _lastPresentId + 1000u)
+                {
+                    // stats.PresentCount は、画面に出た最後の絵の番号になる。
+                    var displayed = stats.PresentCount >= _lastPresentId;
+                    if (displayed || elapsed >= HoldOnScreenLimitMs)
+                    {
+                        _isLastPresentOnScreen = true;
+                        how = $"{(displayed ? "stats" : "limit")} displayed={stats.PresentCount} id={_lastPresentId} refresh={stats.PresentRefreshCount} elapsed={elapsed:0.0}";
+                        return true;
+                    }
+
+                    how = $"stats-waiting displayed={stats.PresentCount} id={_lastPresentId} elapsed={elapsed:0.0}";
+                    return false;
+                }
+
+                if (result.Success)
+                {
+                    // 番号の数え方が違う（起動からの通し番号など）ときは比べられないので、時間で判断する。
+                    statsState = $"incomparable displayed={stats.PresentCount} id={_lastPresentId}";
+                }
+                else
+                {
+                    statsState = $"stats-failed hr=0x{result.Code:X8}";
+                }
+            }
+            catch (Exception ex)
+            {
+                statsState = $"stats-error {ex.GetType().Name}";
+            }
+
+            if (elapsed >= HoldOnScreenFallbackMs)
+            {
+                _isLastPresentOnScreen = true;
+                how = $"fallback {statsState} elapsed={elapsed:0.0}";
+                return true;
+            }
+
+            how = $"fallback-waiting {statsState} elapsed={elapsed:0.0}";
+            return false;
         }
 
         /// <summary>
@@ -802,17 +925,39 @@ namespace NeeView
                 return;
             }
 
-            if (_holdReleaseCountdown > 0)
+            var holdElapsed = HdrPerfLog.Since(_holdStartedAt);
+
+            if (_holdWaitHost is HdrSwapChainHost waiting)
             {
-                _holdReleaseCountdown--;
-                if (_holdReleaseCountdown == 0)
+                if (!waiting.IsShowingFrame())
                 {
-                    held.ReleaseHeldHost(_holdReleaseCountdownReason);
+                    // 待っていた子ウィンドウが隠れたか、無くなった。次の子ウィンドウを待ち直す。
+                    Trace.WriteLine($"HDRHOLD: wait cancelled hwnd=0x{waiting._hwnd.ToInt64():X}, held=0x{held._hwnd.ToInt64():X}, frames={_holdFrames}");
+                    _holdWaitHost = null;
                 }
-                return;
+                else if (waiting.IsLastPresentOnScreen(out var how))
+                {
+                    Trace.WriteLine($"HDRHOLD: next on screen hwnd=0x{waiting._hwnd.ToInt64():X}, held=0x{held._hwnd.ToInt64():X}, {how}, frames={_holdFrames}, holdElapsed={holdElapsed:0.0}");
+                    HdrPerfLog.Write($"ctrl={waiting.PerfOwnerId} on-screen {how}");
+                    held.ReleaseHeldHost(_holdWaitReason);
+                    return;
+                }
+                else
+                {
+                    if (IsTransitionTraceActive)
+                    {
+                        HdrPerfLog.WriteTagged("HDRTRACE", $"ctrl={waiting.PerfOwnerId} wait-on-screen {how} frame={_transitionTraceFrame}");
+                    }
+
+
+                    if (holdElapsed < HoldMaxMs)
+                    {
+                        return;
+                    }
+                }
             }
 
-            if (_holdFrames >= HoldMaxFrames)
+            if (holdElapsed >= HoldMaxMs)
             {
                 held.ReleaseHeldHost("timeout");
                 return;
@@ -820,12 +965,16 @@ namespace NeeView
 
             if (HasPendingHost())
             {
-                _holdNoPendingFrames = 0;
+                _holdNoPendingSince = 0;
                 return;
             }
 
-            _holdNoPendingFrames++;
-            if (_holdNoPendingFrames >= HoldNoPendingFrames)
+            if (_holdNoPendingSince == 0)
+            {
+                _holdNoPendingSince = HdrPerfLog.Now;
+            }
+
+            if (HdrPerfLog.Since(_holdNoPendingSince) >= HoldNoPendingMs)
             {
                 held.ReleaseHeldHost("no-pending");
             }
@@ -845,7 +994,7 @@ namespace NeeView
             if (ReferenceEquals(_heldHost, this))
             {
                 _heldHost = null;
-                _holdReleaseCountdown = 0;
+                _holdWaitHost = null;
             }
 
             // 隠したあとに、また残す状態に入らないようにする。次に表示されたら残せるようになる。
@@ -853,8 +1002,9 @@ namespace NeeView
 
             var heldRect = _appliedWindowRect;
             var hwnd = _hwnd;
-            Trace.WriteLine($"HDRHOLD: release reason={reason}, hwnd=0x{hwnd.ToInt64():X}, frames={_holdFrames}, finalRelease={_isFinalReleasePending}");
-            HdrPerfLog.Write($"ctrl={PerfOwnerId} hold-release reason={reason} frames={_holdFrames}");
+            var holdElapsed = HdrPerfLog.Since(_holdStartedAt);
+            Trace.WriteLine($"HDRHOLD: release reason={reason}, hwnd=0x{hwnd.ToInt64():X}, frames={_holdFrames}, elapsed={holdElapsed:0.0}, finalRelease={_isFinalReleasePending}");
+            HdrPerfLog.Write($"ctrl={PerfOwnerId} hold-release reason={reason} frames={_holdFrames} elapsed={holdElapsed:0.0}");
 
             if (_isFinalReleasePending)
             {
@@ -905,6 +1055,295 @@ namespace NeeView
                 };
                 InvalidateRect(_parentHwnd, ref invalid, false);
             }
+        }
+
+        #endregion
+
+        #region 切り替え中の破棄の後回し
+
+        // 切り替えの途中（前の子ウィンドウを残している、または次の子ウィンドウの絵が画面に出るのを待っている）は、
+        // 隠れている古い子ウィンドウを壊すのも後回しにする。
+        // 子ウィンドウを壊すと DWM はウィンドウの並びを組み直すので、
+        // 表示中の子ウィンドウが一瞬合成されず、画像の領域が黒くなる原因の候補になっている。
+
+        // 切り替えが終わったかを確かめる間隔
+        private static readonly TimeSpan DeferredDestroyInterval = TimeSpan.FromMilliseconds(150);
+
+        private static readonly List<HdrSwapChainHost> _deferredDestroyHosts = new();
+        private static DispatcherTimer? _deferredDestroyTimer;
+
+        private bool _isDestroyDeferred;
+
+        private static bool IsTransitionInProgress()
+        {
+            return _heldHost is not null || _holdWaitHost is not null || HasPendingHost();
+        }
+
+        private static void EnqueueDeferredDestroy(HdrSwapChainHost host)
+        {
+            _deferredDestroyHosts.Add(host);
+            HdrPerfLog.WriteTagged("HDRTRACE", $"ctrl={host.PerfOwnerId} destroy-deferred hwnd=0x{host._hwnd.ToInt64():X} pending={_deferredDestroyHosts.Count} frame={_transitionTraceFrame}");
+
+            if (_deferredDestroyTimer is null)
+            {
+                _deferredDestroyTimer = new DispatcherTimer(DispatcherPriority.Background)
+                {
+                    Interval = DeferredDestroyInterval,
+                };
+                _deferredDestroyTimer.Tick += OnDeferredDestroyTick;
+            }
+
+            _deferredDestroyTimer.Start();
+        }
+
+        private static void OnDeferredDestroyTick(object? sender, EventArgs e)
+        {
+            if (IsTransitionInProgress())
+            {
+                return;
+            }
+
+            _deferredDestroyTimer?.Stop();
+            var hosts = _deferredDestroyHosts.ToArray();
+            _deferredDestroyHosts.Clear();
+            foreach (var host in hosts)
+            {
+                host.FinishDeferredDestroy();
+            }
+        }
+
+        private void FinishDeferredDestroy()
+        {
+            if (!_isDestroyDeferred)
+            {
+                return;
+            }
+
+            _isDestroyDeferred = false;
+            var hwnd = _hwnd;
+            HdrPerfLog.WriteTagged("HDRTRACE", $"ctrl={PerfOwnerId} destroy-finished hwnd=0x{hwnd.ToInt64():X} frame={_transitionTraceFrame}");
+            _liveHosts.Remove(this);
+            if (ReferenceEquals(_lastShownHost, this))
+            {
+                _lastShownHost = null;
+            }
+            _hasPresentedFrame = false;
+            _hasPresentedAnyFrame = false;
+            _deferredPresentTimer?.Stop();
+            _isDeferredPresentQueued = false;
+            _geometry = null;
+            _appliedWindowRect = null;
+            ReleaseDevice();
+            if (hwnd != IntPtr.Zero)
+            {
+                DestroyWindow(hwnd);
+            }
+            _hwnd = IntPtr.Zero;
+        }
+
+        #endregion
+
+        #region 切り替えの観測ログ（HDRTRACE）
+
+        // 切り替えの前後で、子ウィンドウが実際に画面に出ているかを毎フレーム記録する。
+        // 黒い画面が見える瞬間があれば、どの子ウィンドウも出ていないフレーム（onScreen=0）か、
+        // 絵を出す前の子ウィンドウがいちばん上に乗っているフレームとして現れるはず。
+        // 記録するのは、前のフレームから状態が変わったときだけにする。
+
+        // 1 回のきっかけで記録を続けるフレーム数
+        private const int TransitionTraceFrames = 90;
+
+        private const uint GW_HWNDNEXT = 2;
+        private const uint GW_CHILD = 5;
+
+        private static int _transitionTraceRemaining;
+        private static int _transitionTraceFrame;
+        private static bool _isTransitionTraceHooked;
+        private static string? _lastTransitionTraceState;
+
+        private static bool IsTransitionTraceActive => _transitionTraceRemaining > 0;
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out Win32Rect lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern int MapWindowPoints(IntPtr hWndFrom, IntPtr hWndTo, ref Win32Rect lpPoints, uint cPoints);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+        /// <summary>
+        /// 記録を始める。記録中に呼ばれたときは、そこから数え直して延ばす。
+        /// </summary>
+        private static void StartTransitionTrace(string trigger, HdrSwapChainHost host)
+        {
+            if (!IsTransitionTraceActive)
+            {
+                _transitionTraceFrame = 0;
+                _lastTransitionTraceState = null;
+            }
+
+            _transitionTraceRemaining = TransitionTraceFrames;
+            HdrPerfLog.WriteTagged("HDRTRACE", $"ctrl={host.PerfOwnerId} trace-start trigger={trigger} hwnd=0x{host._hwnd.ToInt64():X} frame={_transitionTraceFrame} {DescribeHostWindows()}");
+
+            if (!_isTransitionTraceHooked)
+            {
+                CompositionTarget.Rendering += OnTransitionTraceRendering;
+                _isTransitionTraceHooked = true;
+            }
+        }
+
+        private static void OnTransitionTraceRendering(object? sender, EventArgs e)
+        {
+            _transitionTraceFrame++;
+            var state = DescribeHostWindows();
+            if (!string.Equals(state, _lastTransitionTraceState, StringComparison.Ordinal))
+            {
+                _lastTransitionTraceState = state;
+                HdrPerfLog.WriteTagged("HDRTRACE", $"frame={_transitionTraceFrame} {state}");
+            }
+
+            _transitionTraceRemaining--;
+            if (_transitionTraceRemaining <= 0)
+            {
+                HdrPerfLog.WriteTagged("HDRTRACE", $"trace-end frame={_transitionTraceFrame}");
+                CompositionTarget.Rendering -= OnTransitionTraceRendering;
+                _isTransitionTraceHooked = false;
+            }
+        }
+
+        /// <summary>
+        /// 子ウィンドウの状態を、親ウィンドウの中の重なり順（上から）に並べた文字列にする。
+        /// ctrl: コントロールの id、wv: ウィンドウが表示状態か、r: 親ウィンドウの中での実際の位置と大きさ、
+        /// ui: WPF 側で見えているか、shown: 絵を出した状態で表示されたことがあるか、held: 残している途中か、
+        /// presented: 一度でも Present したか。
+        /// </summary>
+        private static string DescribeHostWindows()
+        {
+            var ordered = new List<HdrSwapChainHost>();
+            var remaining = new List<HdrSwapChainHost>();
+            foreach (var host in _liveHosts)
+            {
+                if (host._hwnd != IntPtr.Zero)
+                {
+                    remaining.Add(host);
+                }
+            }
+
+            // 重なり順は親ウィンドウごとに決まるので、最初に見つかった親ウィンドウでたどる。
+            var parent = remaining.Count > 0 ? remaining[0]._parentHwnd : IntPtr.Zero;
+            if (parent != IntPtr.Zero)
+            {
+                for (var child = GetWindow(parent, GW_CHILD); child != IntPtr.Zero && remaining.Count > 0; child = GetWindow(child, GW_HWNDNEXT))
+                {
+                    var index = remaining.FindIndex(e => e._hwnd == child);
+                    if (index >= 0)
+                    {
+                        ordered.Add(remaining[index]);
+                        remaining.RemoveAt(index);
+                    }
+                }
+            }
+
+            // 親ウィンドウの下に見つからなかったもの（待避用のウィンドウに移されたものなど）は最後に並べる。
+            remaining.Sort((a, b) => a.PerfOwnerId.CompareTo(b.PerfOwnerId));
+            ordered.AddRange(remaining);
+
+            var builder = new System.Text.StringBuilder();
+            var onScreen = 0;
+            foreach (var host in ordered)
+            {
+                var windowVisible = IsWindowVisible(host._hwnd);
+                var actual = GetActualChildRect(host);
+                var isOnScreen = windowVisible && GetParent(host._hwnd) == host._parentHwnd && actual is Int32Rect a && a.Width > 0 && a.Height > 0;
+                if (isOnScreen)
+                {
+                    onScreen++;
+                }
+
+                // 画面に出ている子ウィンドウだけ、スワップチェーンの出し方を調べる。
+                var mode = isOnScreen ? $" cm={host.DescribeCompositionMode()}" : string.Empty;
+                builder.Append($" [ctrl={host.PerfOwnerId} hwnd=0x{host._hwnd.ToInt64():X} wv={(windowVisible ? 1 : 0)} r={FormatRect(actual)} ui={(host.IsVisible ? 1 : 0)} shown={(host._hasBeenShown ? 1 : 0)} held={(host._isHeld ? 1 : 0)} presented={(host._hasPresentedAnyFrame ? 1 : 0)}{mode}]");
+            }
+
+            return $"onScreen={onScreen}{builder}";
+        }
+
+        /// <summary>
+        /// スワップチェーンの絵が、どの方法で画面に出ているか。
+        /// Composed は DWM が合成している状態、Overlay は GPU の別の層（MPO）で重ねている状態になる。
+        /// 後ろの数は、画面に出た最後の絵の番号。取れないときは理由を返す。
+        /// </summary>
+        private string DescribeCompositionMode()
+        {
+            if (_swapChain is null)
+            {
+                return "none";
+            }
+
+            try
+            {
+                using var media = _swapChain.QueryInterfaceOrNull<IDXGISwapChainMedia>();
+                if (media is null)
+                {
+                    return "no-media";
+                }
+
+                var stats = media.FrameStatisticsMedia;
+                return $"{stats.CompositionMode}/{stats.PresentCount}";
+            }
+            catch (SharpGen.Runtime.SharpGenException ex)
+            {
+                return $"hr=0x{ex.ResultCode.Code:X8}";
+            }
+            catch (Exception ex)
+            {
+                return ex.GetType().Name;
+            }
+        }
+
+        /// <summary>
+        /// 子ウィンドウの実際の位置と大きさ（親ウィンドウのクライアント座標）。
+        /// _appliedWindowRect は要求した値なので、実際の値とずれていないかを見るのに使う。
+        /// </summary>
+        private static Int32Rect? GetActualChildRect(HdrSwapChainHost host)
+        {
+            if (host._hwnd == IntPtr.Zero || !GetWindowRect(host._hwnd, out var rect))
+            {
+                return null;
+            }
+
+            var parent = GetParent(host._hwnd);
+            if (parent != IntPtr.Zero)
+            {
+                MapWindowPoints(IntPtr.Zero, parent, ref rect, 2);
+            }
+
+            return new Int32Rect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+        }
+
+        private static string FormatRect(Int32Rect? rect)
+        {
+            return rect is Int32Rect r ? $"({r.X},{r.Y},{r.Width}x{r.Height})" : "none";
+        }
+
+        /// <summary>
+        /// 子ウィンドウを残せなかった理由を記録する。
+        /// 絵を出したことの無い子ウィンドウは残す対象ではないので、記録しない。
+        /// </summary>
+        private void TraceHoldRefused(string reason, string detail)
+        {
+            if (!_hasPresentedAnyFrame)
+            {
+                return;
+            }
+
+            HdrPerfLog.WriteTagged("HDRTRACE", $"ctrl={PerfOwnerId} hold-refused reason={reason} hwnd=0x{_hwnd.ToInt64():X} {detail} frame={_transitionTraceFrame}");
+        }
+
+        private void TraceWindowPosChanging(IntPtr hwnd, uint requestedFlags, string decision)
+        {
+            HdrPerfLog.WriteTagged("HDRTRACE", $"ctrl={PerfOwnerId} poschanging hwnd=0x{hwnd.ToInt64():X} flags=0x{requestedFlags:X} decision={decision} ui={IsVisible} shown={_hasBeenShown} held={_isHeld} presented={_hasPresentedAnyFrame} frame={_transitionTraceFrame}");
         }
 
         #endregion
@@ -1374,6 +1813,10 @@ namespace NeeView
             }
 
             Trace.WriteLine($"HDRDBG: ApplyWindowRect pos=({rect.X},{rect.Y}) size={rect.Width}x{rect.Height}, hwnd=0x{_hwnd.ToInt64():X}, shown={_hasBeenShown}, latest={ReferenceEquals(_lastShownHost, this)}");
+            if (IsTransitionTraceActive)
+            {
+                HdrPerfLog.WriteTagged("HDRTRACE", $"ctrl={PerfOwnerId} apply-rect hwnd=0x{_hwnd.ToInt64():X} from={FormatRect(_appliedWindowRect)} to={FormatRect(rect)} windowVisible={IsWindowVisible(_hwnd)} ui={IsVisible} frame={_transitionTraceFrame}");
+            }
             var previousRect = _appliedWindowRect;
 
             // WndProc の WM_WINDOWPOSCHANGING でこの値を使うので、SetWindowPos より先に更新する。
@@ -1406,6 +1849,8 @@ namespace NeeView
         }
 
         private const int WM_WINDOWPOSCHANGING = 0x0046;
+        private const int WM_WINDOWPOSCHANGED = 0x0047;
+        private const uint SWP_SHOWWINDOW = 0x0040;
         private const uint SWP_NOSIZE = 0x0001;
         private const uint SWP_NOMOVE = 0x0002;
 
@@ -1423,30 +1868,71 @@ namespace NeeView
 
                 // コンテナが隠れると、HwndHost は子ウィンドウも隠そうとする。
                 // 表示中なら隠さずに残し、次の画像が出てから隠す。
+                var requestedFlags = windowPos.flags;
                 if ((windowPos.flags & SWP_HIDEWINDOW) != 0)
                 {
+                    string decision;
                     if (!_isHeld && !_disposed && IsVisible)
                     {
                         // HwndHost の ShowWindowAsync は後から届くので、作った直後の Hidden のときの要求が
                         // 表示されたあとに届くことがある。いまは見えているはずなので、古い要求として無視する。
                         windowPos.flags &= ~SWP_HIDEWINDOW;
                         Trace.WriteLine($"HDRHOLD: stale hide ignored hwnd=0x{hwnd.ToInt64():X}");
+                        decision = "stale-ignored";
                     }
-                    else if (_isHeld || TryBeginHold("hide"))
+                    else if (_isHeld)
                     {
                         windowPos.flags &= ~SWP_HIDEWINDOW;
+                        decision = "kept-held";
                     }
+                    else if (TryBeginHold("hide"))
+                    {
+                        windowPos.flags &= ~SWP_HIDEWINDOW;
+                        decision = "hold-begun";
+                    }
+                    else
+                    {
+                        decision = "hidden";
+                    }
+
+                    TraceWindowPosChanging(hwnd, requestedFlags, decision);
+                }
+                else if ((windowPos.flags & SWP_SHOWWINDOW) != 0)
+                {
+                    TraceWindowPosChanging(hwnd, requestedFlags, "show");
                 }
 
-                windowPos.x = rect.X;
-                windowPos.y = rect.Y;
-                windowPos.cx = Math.Max(0, rect.Width);
-                windowPos.cy = Math.Max(0, rect.Height);
-                windowPos.flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
-                windowPos.flags |= SWP_NOCOPYBITS;
+                var target = new Int32Rect(rect.X, rect.Y, Math.Max(0, rect.Width), Math.Max(0, rect.Height));
+                if (GetActualChildRect(this) is Int32Rect actual && actual == target)
+                {
+                    // 位置も大きさも変わらないときは、動かさない。
+                    // 隠す要求を止めたときなどに SWP_NOCOPYBITS を付けて同じ位置に置き直すと、
+                    // 中身を捨てる指示になる。表示中の画像の領域が一瞬黒くなる原因の候補なので避ける。
+                    windowPos.flags |= SWP_NOMOVE | SWP_NOSIZE;
+                }
+                else
+                {
+                    windowPos.x = target.X;
+                    windowPos.y = target.Y;
+                    windowPos.cx = target.Width;
+                    windowPos.cy = target.Height;
+                    windowPos.flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+                    windowPos.flags |= SWP_NOCOPYBITS;
+                }
+
                 Marshal.StructureToPtr(windowPos, lParam, false);
                 handled = true;
                 return IntPtr.Zero;
+            }
+
+            if (msg == WM_WINDOWPOSCHANGED && lParam != IntPtr.Zero)
+            {
+                var changed = Marshal.PtrToStructure<WINDOWPOS>(lParam);
+                if ((changed.flags & (SWP_HIDEWINDOW | SWP_SHOWWINDOW)) != 0)
+                {
+                    // 表示と非表示が、実際にどちらで決まったか。
+                    HdrPerfLog.WriteTagged("HDRTRACE", $"ctrl={PerfOwnerId} poschanged hwnd=0x{hwnd.ToInt64():X} flags=0x{changed.flags:X} rect=({changed.x},{changed.y},{changed.cx}x{changed.cy}) windowVisible={IsWindowVisible(hwnd)} held={_isHeld}");
+                }
             }
 
             return base.WndProc(hwnd, msg, wParam, lParam, ref handled);
@@ -1562,6 +2048,15 @@ namespace NeeView
                 ApplyWindowRect(geometry);
                 _swapChain.Present((uint)syncInterval, PresentFlags.None);
                 var perfPresented = HdrPerfLog.Now;
+
+                // 残している子ウィンドウを隠すときに、この絵が画面に出たかを確かめるのに使う。
+                _lastPresentId = _swapChain.LastPresentCount;
+                _lastPresentAt = perfPresented;
+                _isLastPresentOnScreen = false;
+                if (IsTransitionTraceActive)
+                {
+                    HdrPerfLog.WriteTagged("HDRTRACE", $"ctrl={PerfOwnerId} present hwnd=0x{_hwnd.ToInt64():X} rect={FormatRect(_appliedWindowRect)} sync={syncInterval} id={_lastPresentId} frame={_transitionTraceFrame}");
+                }
                 if (_perfPresentCount < PerfPresentLogLimit)
                 {
                     _perfPresentCount++;
@@ -2634,11 +3129,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 Trace.WriteLine($"HDR: SwapChain colorspace {scrgbColorSpace} not supported or failed.");
 
                 using var resetSwapChain4 = swapChain.QueryInterfaceOrNull<IDXGISwapChain4>();
-                if (resetSwapChain4 is not null)
-                {
-                    var noneMetadata = default(HdrMetadataHdr10);
-                    resetSwapChain4.SetHDRMetaData(HdrMetadataType.None, in noneMetadata);
-                }
+                ClearHdrMetadata(resetSwapChain4);
 
                 return ColorSpaceApplyResult.None;
             }
@@ -2677,8 +3168,17 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 using var swapChain4 = swapChain.QueryInterfaceOrNull<IDXGISwapChain4>();
                 if (swapChain4 is not null)
                 {
-                    var metadata = CreateHdr10Metadata(profile);
-                    swapChain4.SetHDRMetaData(HdrMetadataType.Hdr10, in metadata);
+                    if (IsHdr10MetadataSkipped)
+                    {
+                        // 調査用。HDR10 のメタデータを設定せず、設定していない状態にする。
+                        ClearHdrMetadata(swapChain4);
+                        Trace.WriteLine("HDR: HDR10 metadata skipped by NEEVIEW_HDR_SKIP_HDR10_METADATA.");
+                    }
+                    else
+                    {
+                        var metadata = CreateHdr10Metadata(profile);
+                        swapChain4.SetHDRMetaData(HdrMetadataType.Hdr10, in metadata);
+                    }
                 }
 
                 _useHdr10Output = _isShaderPipelineAvailable;
@@ -2707,11 +3207,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 Trace.WriteLine($"HDR: SwapChain colorspace set to {scrgbColorSpace}");
 
                 using var metadataResetSwapChain4 = swapChain.QueryInterfaceOrNull<IDXGISwapChain4>();
-                if (metadataResetSwapChain4 is not null)
-                {
-                    var noneMetadata = default(HdrMetadataHdr10);
-                    metadataResetSwapChain4.SetHDRMetaData(HdrMetadataType.None, in noneMetadata);
-                }
+                ClearHdrMetadata(metadataResetSwapChain4);
 
                 return true;
             }
@@ -2746,6 +3242,28 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             catch
             {
                 return false;
+            }
+        }
+
+        /// <summary>
+        /// スワップチェーンの HDR のメタデータを外す。
+        /// 外すときは大きさ 0 と null を渡す。HdrMetadataHdr10 の大きさを渡すと E_INVALIDARG で失敗する。
+        /// 失敗しても色空間の設定には影響しないので、ここで止める。
+        /// </summary>
+        private static void ClearHdrMetadata(IDXGISwapChain4? swapChain4)
+        {
+            if (swapChain4 is null)
+            {
+                return;
+            }
+
+            try
+            {
+                swapChain4.SetHDRMetaData(HdrMetadataType.None, 0, IntPtr.Zero);
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"HDR: Clearing HDR metadata failed. error={ex.Message}");
             }
         }
 
@@ -2996,6 +3514,11 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             if (isHeld)
             {
                 _isFinalReleasePending = true;
+            }
+            else if (_hwnd != IntPtr.Zero && !IsWindowVisible(_hwnd) && IsTransitionInProgress())
+            {
+                // スワップチェーンの解放とウィンドウの破棄は、DestroyWindowCore で後回しにする。
+                _isDestroyDeferred = true;
             }
             else
             {

@@ -886,7 +886,10 @@ namespace NeeView
             if (disposing)
             {
                 Trace.WriteLine("HDRDBG: HdrSwapChainImageContentControl.Dispose");
-                WindowTitle.SetDebugSuffix("HDRDBG disposed");
+                if (IsDebugOverlayEnabled)
+                {
+                    WindowTitle.SetDebugSuffix("HDRDBG disposed");
+                }
                 CancelFallbackHide();
                 StopFrameDiagnostics();
                 _host?.Dispose();

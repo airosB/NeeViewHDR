@@ -32,9 +32,23 @@ namespace NeeView
         /// </summary>
         public static double Since(long from) => Ms(from, Now);
 
+        /// <summary>
+        /// QueryPerformanceCounter の値（Stopwatch と同じ時計）を、t= と同じ経過時間に直す。
+        /// DXGI が返す時刻（Desktop Duplication の LastPresentTime など）を、ログの時刻と並べるのに使う。
+        /// </summary>
+        public static double MsFromTimestamp(long timestamp) => Ms(Origin, timestamp);
+
         public static void Write(string message)
         {
             Trace.WriteLine($"HDRPERF: t={Ms(Origin, Now):0.0} {message}");
+        }
+
+        /// <summary>
+        /// HDRPERF と同じ時計で、別の見出しの行を出す。集計スクリプトの対象には入らない。
+        /// </summary>
+        public static void WriteTagged(string tag, string message)
+        {
+            Trace.WriteLine($"{tag}: t={Ms(Origin, Now):0.0} {message}");
         }
     }
 }
