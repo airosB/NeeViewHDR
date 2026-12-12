@@ -100,6 +100,7 @@ namespace NeeView
             if (_disposedValue) return;
 
             (_imageControl as HdrSwapChainImageContentControl)?.NotifyRenderTransformChanged();
+            (_imageControl as HdrViewImageContentControl)?.NotifyRenderTransformChanged();
         }
 
         public FrameworkElement CreateLoadedContent(object data)
@@ -133,6 +134,12 @@ namespace NeeView
                 if (presentationImageSource is DrawingImage)
                 {
                     nextControl = new CropImageContentControl(_viewContent.Element, presentationImageSource, _viewContent.ViewContentSize, _viewContent.BackgroundSource);
+                }
+                else if (HdrViewPresenter.IsPresenterModeActive && presentationImageSource is BitmapSource presenterBitmap)
+                {
+                    // 表示エリア全体を覆う子ウィンドウで描く。HDR でない画像も同じ子ウィンドウで描き、子ウィンドウを出し入れしない。
+                    nextControl = new HdrViewImageContentControl(_viewContent.Element, presenterBitmap, _viewContent.ViewContentSize, _viewContent.BackgroundSource, payloadKey, _viewContent.Page?.ToString() ?? "?");
+                    useTrueHdrSwapChain = false;
                 }
                 else if (useTrueHdrSwapChain)
                 {

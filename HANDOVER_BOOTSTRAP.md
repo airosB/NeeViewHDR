@@ -3,18 +3,13 @@
 ## この文書の目的
 この文書は、別セッションのエージェントが [HANDOVER.md](HANDOVER.md) とセットで受け取り、追加ヒアリングなしで実装と検証を開始するための初期条件をまとめる。
 
+## 2026-12-14 追記
+- 最新の状態と次の作業は、[HANDOVER.md](HANDOVER.md) のいちばん上の「次のエージェントへの指示（2026-12-14、コピー用）」を正とする。
+- 表示の方式を、ページごとの子ウィンドウ（旧方式）から、表示エリア全体を覆う 1 つの子ウィンドウ（`HdrViewPresenter`、新方式）に置き換えている途中。この文書の以下の内容（`HDRHOLD` を維持する、など）は旧方式のもので、新方式には当てはまらない。
+
 ## 2026-12-03 追記
-- 最新の状態は [HANDOVER.md](HANDOVER.md) の「2026-12-03」の節を正とする。P0・P1 は完了扱い。
 - 以下の「現状実装の読み順」「ログ計測の埋め込みマップ」の行番号（`#L333` など）は 2026-11-30 時点のもので、`HdrSwapChainHost.cs` はその後大きく変わっている。行番号ではなくログの文字列（`HDRDBG:`、`HDRHOLD:` など）で検索すること。
 - 子ウィンドウの引き継ぎのログは `HDRHOLD:`。デバッグスイッチに `NEEVIEW_HDR_PARENT_KEEP_CLIPCHILDREN`（親ウィンドウの `WS_CLIPCHILDREN` を外さない）が加わった。
-
-## 開始順（必須）
-1. [HANDOVER.md](HANDOVER.md) の「2026-12-03」の節を読んで、現在の状態と方針制約を確認する。
-2. その後に本ファイルの実行手順へ進む。
-
-この順序を守る理由:
-1. 既存方針（watchdog非強制、previousOverlay不採用）を壊さずに継続するため。
-2. P0・P1 は完了扱いで、残りは HANDOVER.md の「既知の制限」と P2 のため。
 
 ## 受け入れ前提（最重要）
 1. 品質優先: 未準備フレームを見せない。
@@ -177,10 +172,3 @@ powershell -ExecutionPolicy Bypass -File .\tools\HdrDiag\Extract-HdrTimeline.ps1
 ## 補足
 - 本文書は運用起点であり、仕様決定は [HANDOVER.md](HANDOVER.md) を優先する。
 - 実装者は最初のPR説明に、上記チェックリスト結果とログ抜粋を必ず添付する。
-
-## 次セッション向け実行指示（短縮版）
-1. [HANDOVER.md](HANDOVER.md) の「2026-12-03」の節と進捗サマリを確認する。P0・P1 は完了扱い。
-2. 子ウィンドウの引き継ぎ（`HDRHOLD`）と、親ウィンドウの `WS_CLIPCHILDREN` を外す処理を維持する。
-3. watchdogを表示強制に戻さない。未Ready世代を表示しない。HDR previousOverlay案は採用しない。
-4. 変更後に `dotnet build NeeView/NeeView.csproj -c Debug -nologo -v minimal` を実行する。
-5. 高速連打を再現後、`powershell -ExecutionPolicy Bypass -File .\\tools\\HdrDiag\\Extract-HdrTimeline.ps1` を実行し、サマリ値をPR説明へ添付する。

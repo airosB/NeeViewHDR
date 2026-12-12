@@ -54,7 +54,7 @@ namespace NeeView
             Hdr10,
         }
 
-        private static readonly bool EnableExperimentalShaderPath = IsShaderPathEnabled();
+        internal static readonly bool EnableExperimentalShaderPath = IsShaderPathEnabled();
         private const int ParallelConvertThreshold = 512 * 512 * 4;
         private const int MaxPrewarmedHalfBuffers = 3;
         private static readonly object _sharedDeviceLock = new();
@@ -552,6 +552,39 @@ namespace NeeView
             }
         }
 
+        /// <summary>
+        /// 表示エリア全体を覆う子ウィンドウ（HdrViewPresenter）用に、同じウィンドウクラスで子ウィンドウを作る。
+        /// マウスの操作を親に通す性質も、このクラスのものになる。
+        /// </summary>
+        internal static IntPtr CreatePresenterChildWindow(IntPtr parentHwnd)
+        {
+            EnsureHostWindowClass();
+            var hwnd = CreateWindowEx(
+                WS_EX_NOPARENTNOTIFY,
+                HostWindowClassName,
+                string.Empty,
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_DISABLED,
+                0, 0, 0, 0,
+                parentHwnd,
+                IntPtr.Zero,
+                GetModuleHandle(null),
+                IntPtr.Zero);
+            if (hwnd == IntPtr.Zero)
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+
+            return hwnd;
+        }
+
+        internal static void DestroyPresenterChildWindow(IntPtr hwnd)
+        {
+            if (hwnd != IntPtr.Zero)
+            {
+                DestroyWindow(hwnd);
+            }
+        }
+
         private static IntPtr HostWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
         {
             switch (msg)
@@ -609,11 +642,11 @@ namespace NeeView
         // 外すと、ほかの子ウィンドウ（動画再生など）の上に WPF が描いてしまうおそれがあるので、
         // 戻したいときは NEEVIEW_HDR_PARENT_KEEP_CLIPCHILDREN=1 で付けたままにできる。
         // 一度外したら、HDR 表示をやめても元には戻さない。
-        private static readonly bool IsParentClipChildrenDisabled = !IsSwitchEnabled("NEEVIEW_HDR_PARENT_KEEP_CLIPCHILDREN", "NeeView.HdrParentKeepClipChildren");
+        internal static readonly bool IsParentClipChildrenDisabled = !IsSwitchEnabled("NEEVIEW_HDR_PARENT_KEEP_CLIPCHILDREN", "NeeView.HdrParentKeepClipChildren");
 
         // 調査用。スワップチェーンに HDR10 のメタデータを設定しない。
         // メタデータを受け取ったモニターが明るさを調整し直していないかを確かめるのに使う。
-        private static readonly bool IsHdr10MetadataSkipped = IsSwitchEnabled("NEEVIEW_HDR_SKIP_HDR10_METADATA", "NeeView.HdrSkipHdr10Metadata");
+        internal static readonly bool IsHdr10MetadataSkipped = IsSwitchEnabled("NEEVIEW_HDR_SKIP_HDR10_METADATA", "NeeView.HdrSkipHdr10Metadata");
 
         private const int GWL_STYLE = -16;
         private const long WS_CLIPCHILDREN = 0x02000000;
@@ -624,7 +657,7 @@ namespace NeeView
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
         private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
 
-        private static bool IsSwitchEnabled(string environmentVariable, string appContextSwitch)
+        internal static bool IsSwitchEnabled(string environmentVariable, string appContextSwitch)
         {
             var env = System.Environment.GetEnvironmentVariable(environmentVariable);
             if (string.Equals(env, "1", StringComparison.OrdinalIgnoreCase)
@@ -636,7 +669,7 @@ namespace NeeView
             return AppContext.TryGetSwitch(appContextSwitch, out var enabled) && enabled;
         }
 
-        private static void DisableParentClipChildren(IntPtr parentHwnd)
+        internal static void DisableParentClipChildren(IntPtr parentHwnd)
         {
             var style = GetWindowLongPtr(parentHwnd, GWL_STYLE).ToInt64();
             if ((style & WS_CLIPCHILDREN) == 0)
@@ -2655,7 +2688,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             }
         }
 
-        private static Int32Rect? NormalizeSourceRect(Int32Rect? rect, int bitmapWidth, int bitmapHeight)
+        internal static Int32Rect? NormalizeSourceRect(Int32Rect? rect, int bitmapWidth, int bitmapHeight)
         {
             if (!rect.HasValue)
             {
@@ -2716,7 +2749,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             }
         }
 
-        private static (Half[] Data, uint RowPitch) CreateHalfBuffer(BitmapSource source)
+        internal static (Half[] Data, uint RowPitch) CreateHalfBuffer(BitmapSource source)
         {
             var pixelCount = source.PixelWidth * source.PixelHeight;
             var componentCount = pixelCount * 4;
@@ -2751,7 +2784,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             }
         }
 
-        private static (byte[] Data, uint RowPitch) CreateBgra8Buffer(BitmapSource source)
+        internal static (byte[] Data, uint RowPitch) CreateBgra8Buffer(BitmapSource source)
         {
             var bitmap = source.Format == System.Windows.Media.PixelFormats.Bgra32
                 ? source
@@ -3140,7 +3173,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             }
         }
 
-        private static bool IsHdrOutputColorSpace(ColorSpaceType colorSpace)
+        internal static bool IsHdrOutputColorSpace(ColorSpaceType colorSpace)
         {
             if (colorSpace == ColorSpaceType.RgbFullG10NoneP709)
             {
@@ -3218,7 +3251,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             }
         }
 
-        private static bool TryGetOutputDescription(IDXGISwapChain1 swapChain, out OutputDescription1 description)
+        internal static bool TryGetOutputDescription(IDXGISwapChain1 swapChain, out OutputDescription1 description)
         {
             description = default;
 
@@ -3250,7 +3283,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         /// 外すときは大きさ 0 と null を渡す。HdrMetadataHdr10 の大きさを渡すと E_INVALIDARG で失敗する。
         /// 失敗しても色空間の設定には影響しないので、ここで止める。
         /// </summary>
-        private static void ClearHdrMetadata(IDXGISwapChain4? swapChain4)
+        internal static void ClearHdrMetadata(IDXGISwapChain4? swapChain4)
         {
             if (swapChain4 is null)
             {
@@ -3267,7 +3300,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             }
         }
 
-        private static HdrMetadataHdr10 CreateHdr10Metadata(HdrDisplayEnvironment.HdrDisplayProfile profile)
+        internal static HdrMetadataHdr10 CreateHdr10Metadata(HdrDisplayEnvironment.HdrDisplayProfile profile)
         {
             var metadata = new HdrMetadataHdr10();
 
@@ -3303,6 +3336,40 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 _sharedDeviceRefCount++;
                 _device = _sharedDevice;
                 _context = _sharedContext;
+            }
+        }
+
+        /// <summary>
+        /// 表示エリア全体を覆う子ウィンドウ（HdrViewPresenter）が、共有のデバイスを借りる。
+        /// 借りているあいだは捨てられない。返すときは ReleaseSharedDeviceReference を呼ぶ。
+        /// </summary>
+        internal static bool TryAcquireSharedDevice(out ID3D11Device? device, out ID3D11DeviceContext? context)
+        {
+            lock (_sharedDeviceLock)
+            {
+                if (!TryEnsureSharedDevice())
+                {
+                    device = null;
+                    context = null;
+                    return false;
+                }
+
+                _sharedDeviceRefCount++;
+                device = _sharedDevice;
+                context = _sharedContext;
+                return true;
+            }
+        }
+
+        internal static void ReleaseSharedDeviceReference()
+        {
+            lock (_sharedDeviceLock)
+            {
+                _sharedDeviceRefCount = Math.Max(0, _sharedDeviceRefCount - 1);
+                if (_sharedDeviceRefCount == 0 && !_isSharedDeviceRetained)
+                {
+                    DisposeSharedDevice();
+                }
             }
         }
 

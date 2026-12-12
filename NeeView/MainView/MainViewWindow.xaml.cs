@@ -34,6 +34,9 @@ namespace NeeView
             InitializeComponent();
             WindowChromeTools.SetWindowChromeSource(this);
 
+            // タイトルが変わるたびに WindowChrome がウィンドウを一瞬見えない状態にして、HDR 表示がちらつくのを防ぐ。
+            HdrWindowTextGuard.Attach(this);
+
             this.DataContext = this;
 
             this.SetBinding(MainViewWindow.TitleProperty, new Binding(nameof(WindowTitle.Title)) { Source = WindowTitle.Current });

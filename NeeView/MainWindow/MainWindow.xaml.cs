@@ -57,6 +57,9 @@ namespace NeeView
             StartupLog.Mark("App.MainWindow InitializeComponent done");
             WindowChromeTools.SetWindowChromeSource(this);
 
+            // タイトルが変わるたびに WindowChrome がウィンドウを一瞬見えない状態にして、HDR 表示がちらつくのを防ぐ。
+            HdrWindowTextGuard.Attach(this);
+
             // TextBox の ContextMenu のスタイルを変更する ... やりすぎ？
             // ThemeProfile.InitializeEditorContextMenuStyle(this);
 

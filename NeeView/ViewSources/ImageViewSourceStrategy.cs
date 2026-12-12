@@ -11,12 +11,14 @@ namespace NeeView
     public class ImageViewSourceStrategy : IViewSourceStrategy
     {
         private readonly Picture _picture;
+        private readonly IPictureSource _pictureSource;
         private bool? _lastHdrRequested;
 
 
         public ImageViewSourceStrategy(IPictureSource pictureSource)
         {
             _picture = new Picture(pictureSource);
+            _pictureSource = pictureSource;
         }
 
 
@@ -73,6 +75,15 @@ namespace NeeView
                 }
 
                 _lastHdrRequested = Config.Current.Image.Standard.IsHdrDisplayEnabled;
+
+                // HDR 表示用の子ウィンドウで描くテクスチャを、デコードが終わったこの時点で作り始める（先読み）。
+                if (_picture.ImageSource is System.Windows.Media.Imaging.BitmapSource bitmap)
+                {
+                    var entry = _pictureSource.ArchiveEntry;
+                    var payloadKey = HdrSwapChainHost.CreateUltraHdrPayloadKey(entry.EntryFullName, bitmap.PixelWidth, bitmap.PixelHeight);
+                    HdrViewPresenter.RequestPrefetch(bitmap, payloadKey, entry.EntryLastName);
+                }
+
                 return new DataSource(new ImageViewData(_picture.ImageSource), _picture.GetMemorySize(), null);
             }
             else

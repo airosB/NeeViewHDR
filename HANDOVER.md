@@ -1,5 +1,116 @@
 # HANDOVER
 
+## 次のエージェントへの指示（2026-12-14、コピー用）
+
+以下をそのまま次のエージェントに渡す。
+
+1. 最初に読む
+   - この HANDOVER の「作業中（2026-12-12）」の節の全体（経緯、実装、実機確認、タイトルの変更への対策、テクスチャの先読み、未対応）。
+   - 背景として、「調査中（2026-12-07）」の節の「画面に送られた絵の記録」と「3 回目の実機確認」。黒が出た仕組みの調べ方と結論が書いてある。
+   - それより下の節（2026-12-07 以前）は旧方式の経緯。旧方式に手を入れるとき以外は読まなくてよい。
+2. 現在の状態
+   - 新方式（表示エリア全体を覆う 1 つの子ウィンドウ `HdrViewPresenter`）は、`NEEVIEW_HDR_VIEW_PRESENTER=1` のときだけ有効。標準はまだ旧方式（ページごとの `HdrSwapChainHost`）。
+   - `HdrWindowTextGuard` は、HDR 表示がオンなら新旧どちらの方式でも有効。
+   - 実機で確認済み: ページ送りの黒と暗転の解消、先読みによるページ移動から Present まで 3〜7ms。
+   - 変更はすべて未コミット。コミットは依頼者が行うので、エージェントはコミットしない。
+3. 守ること
+   - ページ送りで、子ウィンドウの表示・非表示、重なり順、位置を変えない。画面の切り替えは、同じスワップチェーンへの Present 1 回で行う。
+   - 次のページのテクスチャがそろうまで Present しない（前の絵を出したままにする）。準備のできていない絵や、SDR を先に出してから HDR にする表示はしない。watchdog などで表示を強制しない。
+   - 親ウィンドウの `WS_VISIBLE` を外す処理を入れない。`HdrWindowTextGuard` を外さない。外すと、タイトルが変わるたびに子ウィンドウが 1 回分合成されず、下の WPF の絵が見える。
+   - 待ち時間はフレーム数ではなくミリ秒で決める。依頼者のモニターは 160Hz。
+   - UI スレッドでテクスチャを作らない。テクスチャを捨てるのは UI スレッドだけにする（描画の途中で捨てないため）。
+   - シェーダーのソースには ASCII 以外の文字を入れない。
+   - コードのコメントは自然な日本語にする（依頼者の CLAUDE.md の方針）。
+   - 依頼者のモニター（INNOCN GA32V1M、mini-LED。HDR 表示中はローカルディミングを完全には切れない）では、「次の画像が暗く出てから安定する」見え方がある。`HDROUT` で PC の出力の明るさが最初から一定なら、モニター側の反応として追わない。
+4. 次の作業（依頼者に優先順位を確認してから始める。決まらなければ上から）
+   1. 表示エリアの別ウィンドウ化（`MainViewManager`、`MainViewWindow`）への対応。HwndHost は WPF の木の付け替えで子ウィンドウを壊さず、`SetParent` で親を付け替える。`BuildWindowCore` は呼ばれない。親の変化を検出して、新しい親の `WS_CLIPCHILDREN` を外す、`HdrOutputProbe` の対象を変える、必要ならスワップチェーンを作り直して Present し直す。`HdrWindowTextGuard` は `MainViewWindow` にも付けてある。
+   2. モニターの移動、Windows 側の HDR のオンとオフ、DPI の変化、デバイスの消失（Present や `CreateTexture2D` の `DXGI_ERROR_DEVICE_REMOVED`）への対応。出力の色空間を確かめ直し、スワップチェーンを作り直す。HDR でないモニターでの扱い（子ウィンドウを隠すか、SDR で出力するか）も決める。
+   3. 背景。市松模様、カスタム（画像）の背景、透過画像の下のページの背景（`PageBackgroundSource`）。いまは単色以外は黒で代わりに塗っている。
+   4. SDR の白の明るさ。いまは 203nits 固定。Windows の「SDR コンテンツの明るさ」（`DisplayConfigGetDeviceInfo` の SDR white level）に合わせるか、HDR の画像にも使うかは依頼者に確認する。
+   5. パノラマ表示（複数のコンテナが同時に見える）の確認。
+   6. 新方式を標準にする。スイッチを反転し、旧方式に戻すスイッチ（たとえば `NEEVIEW_HDR_LEGACY_HOST=1`）を用意する。
+   7. 依頼者の確認後、旧方式を削除する。対象は `HdrSwapChainHost` の子ウィンドウまわり（`HDRHOLD`、`HDRTRACE`、破棄の後回しなど）、`HdrSwapChainImageContentControl`、`ImageViewContentStrategy` の切り替えの重ね合わせと `HDRGEN`、`ViewContent.ContainsHdrSwapChainContent`、`PageFrameContainer` の HDR の分岐。共有のデバイス、payload の管理、色空間の関数など新方式が使っているものは、新しいクラスに移してから消す。
+5. ビルド
+   - WSL から `dotnet.exe build NeeView/NeeView.csproj -c Debug -p:Platform=x64 -p:BuildProjectReferences=false -nologo -v minimal`。
+6. 実機確認
+   - 手元では HDR の画面を見られないので、確認は依頼者に頼む。起動の仕方（実行ファイルのフォルダーで PowerShell から）:
+     ```powershell
+     $env:NEEVIEW_HDR_VIEW_PRESENTER = "1"
+     $env:NEEVIEW_HDR_OUTPUT_PROBE = "1"
+     .\NeeViewHDR.exe
+     ```
+   - ログは `NeeView/bin/x64/Debug/net10.0-windows/win-x64/Profile/Log-1.0.0.txt`。起動ごとに上書きされることも、前回の分に続けて書かれることもある。依頼者が別名で保存していることもある。
+   - 依頼者はデータを取るのに時間がかかる。1 回の確認でなるべく多く判断できるよう、必要なログやスイッチを先に入れてから頼む。見てほしいことは具体的に書く。
+7. ログの見方
+   - `HDROUT: ... frame present=<DWM が出した時刻> nits=[...]`: DWM が送った絵の、ウィンドウ中央の縦の線上の 5 点の明るさ。ページ移動（`HDRPERF: ... move next=`）から `HDRVIEW: present` までに、値が下がった行が無いこと。黒なら 4 前後（NeeView の背景）、前の画像の SDR 版が見えたなら元の値の 2〜5 割になる。
+   - `HDRVIEW: present gen= reason= items=[...] texture= render= present=`、`hold ... pending=[...]`、`mode hidden|visible reason=`、`swapchain created|resized`。
+   - `HDRTEX: upload source=prefetch|demand ...`、`evict reason=...`。
+   - `HDRWIN: settext handled`。ページ送りのあいだに `visible-removed` が出たら、タイトルの対策が効いていない。
+   - `tools/HdrDiag/Extract-HdrTimeline.ps1` で上のタグの行を抜き出せる。
+
+## 作業中（2026-12-12）: 表示エリア全体を覆う 1 つの子ウィンドウへの置き換え（一部実機確認済み）
+
+### 経緯
+- ページごとの子ウィンドウを出し入れする方式では、DWM がウィンドウの表示・非表示・重なり順の変化と、スワップチェーンの絵を同じ更新にそろえられず、どの絵も映らない更新（黒）が挟まることを `HDROUT` で確認した（下の「調査中（2026-12-07）」の節）。前のコンテナを隠しただけでも、新しい子ウィンドウの合成を確認してから前を隠しても起きた。
+- 依頼者の決定: 表示エリア全体を 1 つの子ウィンドウで覆い、ページ送りでは同じスワップチェーンに Present するだけにする。表示エリアに重なる NeeView 自身の部品（自動で隠れるメニュー、ページのスライダー、フィルムストリップ、自動で隠れるサイドパネル、ページのタイトル、NeeView 内の通知など）が隠れるのは許容。HDR でない画像も同じ子ウィンドウで描く。画像エフェクトが有効なときは子ウィンドウを隠して全部 WPF で描く（SDR へのエフェクトはいまどおり）。HDR のままのエフェクトはあとで検討する。
+- 計画: `~/.claude/plans/elegant-swimming-wind.md`（段階 0〜7）。段階 0（共有部分の移動）は、旧方式と比べられるよう後回しにした。旧方式を消す段階 7 で移す。
+
+### 今回の実装（段階 1〜2 と、段階 3 の最小限）
+- スイッチ `NEEVIEW_HDR_VIEW_PRESENTER=1`（AppContext: `NeeView.HdrViewPresenter`）のときだけ新方式。付けなければ旧方式のまま。
+- `HdrViewPresenter`（`NeeView/ViewContents/HdrViewPresenter.cs`）: `MainView` の `View` グリッドに 1 つだけ置く HwndHost。子ウィンドウ、スワップチェーン（FlipDiscard、HDR10 の R10G10B10A2、だめなら FP16 の scRGB）、シェーダー、テクスチャの置き場所（`HdrViewTextureCache`。2026-12-14 の先読みで最大 10 枚、768MB に変更）を持つ。
+  - 描き直しの要求（表示エリアのレイアウト、祖先の RenderTransform の変化、設定の変更など）を受けると、`CompositionTarget.Rendering` で、変化が止まるまで毎フレーム確かめる。
+  - `SocketView` の下の表示中の `ViewContent` を集め、次のように決める。
+    - 画像（`HdrViewImageContentControl`）だけなら、背景色で塗ってから画像を描き、Present する。前回と同じ内容なら Present しない。画像の組が変わったときは `Present(1)`、位置だけのときは `Present(0)`。
+    - 読み込み中のページがあれば、Present せず前の絵を出しておく（`HDRVIEW: hold`）。
+    - 画像以外のページ、エフェクトが有効、表示中のページが無い、HDR 表示がオフのときは、子ウィンドウを隠す（`HDRVIEW: mode hidden reason=...`）。戻すときは、隠したまま Present してから表示し、2 フレーム Present し直す。
+  - テクスチャは UI スレッドで、必要になったときに作る（2026-12-14 の先読みで、作業用のスレッドで作る形に変更）。
+- `HdrViewImageContentControl`（`NeeView/ViewContents/HdrViewImageContentControl.cs`）: ページ側の場所取り。画像、payload のキー、切り出し範囲と、子ウィンドウから見た画像の 3 隅と切り抜きの範囲（デバイスピクセル）を渡す。子ウィンドウを隠したときに備えて、WPF にも同じ画像を描いている（子ウィンドウの下に隠れる）。
+- シェーダー: 画像の外は `discard`（見開きの 2 枚を同じ絵に描くため）。SDR の 8 ビット画像も sRGB から線形に直す。scRGB の出力でゲインマップと SDR の白の明るさを反映する（旧方式のシェーダーはどちらも抜けていた）。透過のある画像は表示エリアの背景色と合成する（ページの背景の設定はまだ反映しない）。
+- 背景: `PageFrameBackground.Bg1Brush` が単色ならその色、そうでなければ黒。SDR の白の明るさ（203nits 固定）で塗る。
+- `HdrSwapChainHost` には、共有のデバイスを借りる `TryAcquireSharedDevice` / `ReleaseSharedDeviceReference`、子ウィンドウを作る `CreatePresenterChildWindow`、いくつかの関数を internal にしただけの変更。
+- ログ: `HDRVIEW: window build|destroy`、`swapchain created|resized`、`present gen= reason= items=[id:ページ:種類:大きさ] out= size= texture= render= present=`、`hold`、`mode hidden|visible`、`HDRTEX: upload|evict`、`HDRPERF: view-present`。
+
+### 実機確認（2026-12-12、`NEEVIEW_HDR_VIEW_PRESENTER=1`）
+- 依頼者の評価: 肉眼ではかなり安定。横長と縦長の切り替えの違和感も減った。ただし「前→黒→前→次」が 3 回（2→3 は薄く暗くなる程度、10→11、26→27）。
+- `HDROUT` では、真っ黒（`[4,4,4,4,4]`）は 0 回。3 回とも、ページ移動（`HDRPERF move`）の 2.6〜3.1ms 後の 1 回の更新だけ、前の画像が暗くなり（→11 なら `[456,27,12,7,1]` が `[82,13,8,4,1]`）、次の更新で元に戻った。そのあいだ子ウィンドウには何もしていない（Present も表示の変更も無い）。
+- 暗くなった値は、前の画像を WPF で SDR 表示した明るさに近い。子ウィンドウがその 1 回だけ合成されず、下の WPF の絵（場所取りが描いている SDR の画像）が見えたと考えられる。旧方式の 4nits の黒も、同じことが起きて下の WPF の背景が見えていたと考えられる。
+- 原因の見立て: ページ移動のたびにウィンドウのタイトル（画像名）が変わる。WPF の `WindowChrome`（`WindowChromeWorker._HandleSetTextOrIcon`）は、`WM_SETTEXT` と `WM_SETICON` のたびに `WS_VISIBLE` を外して `DefWindowProc` に渡し、付け直す（標準のタイトルバーを描かせないため）。その一瞬に DWM が合成すると、親が見えない扱いになった子ウィンドウのスワップチェーンだけが抜ける、と推測。タイトルバーや画像の外の背景が暗くならなかったこととも合う。
+- 4→5、22→23 の「次が暗く出てから安定」は、`HDROUT` では新しい画像の明るさが最初の更新から一定。モニターのローカルディミングの反応と考えられる。
+
+### タイトルの変更への対策（2026-12-12、実機未確認）
+- `HdrWindowTextGuard`（`NeeView/ViewContents/HdrWindowTextGuard.cs`）を `MainWindow` と `MainViewWindow` に付けた。`Loaded` で `HwndSource` にフックを付け、`WindowChrome` より先に `WM_SETTEXT` / `WM_SETICON` を受け取る（フックはあとから付けたものが先に呼ばれる前提。違っていればログで分かる）。
+- `WS_VISIBLE` は外さず、`WS_CAPTION` の一部（`WS_DLGFRAME`）を一瞬外して `DefWindowProc` に渡す。`DefWindowProc` は `WS_CAPTION` のときだけタイトルバーを描き直す。
+- HDR 表示がオンのときだけ動く。`NEEVIEW_HDR_KEEP_CHROME_SETTEXT=1`（AppContext: `NeeView.HdrKeepChromeSetText`）で無効にして `WindowChrome` に任せる。
+- ログ: `HDRWIN: attached ...`、`settext handled ...`、`visible-removed ...`（誰かが `WS_VISIBLE` を外そうとした。これが出ていれば、`WindowChrome` に先を越されているか、ほかの処理が外している）。
+- 旧方式（ページごとの子ウィンドウ）にも効くはず。
+- 心配な点: 一瞬 `WS_DLGFRAME` を外すことで、タイトルバーの周りや枠がちらつく可能性。
+
+### タイトルの変更への対策の実機確認（2026-12-12、新方式と併用）
+- 依頼者の評価: 「前→黒→前→次」は皆無。
+- ログ: ページ送り 27 回のタイトルの変更は、27 回とも `HDRWIN: settext handled`。`visible-removed` は起動中（`MainWindow.Show` の途中、画像を出す前）の 2 回だけで、ページ送りのあいだは 0 回。`HDROUT` でも、ページ移動から Present までのあいだに暗い更新は 0 回。
+- 残った「次が暗く出てから安定」（2→3、19→20、22→23、縦長から横長の 26→27 で前の領域だけ暗い）は、どれも `HDROUT` で新しい画像の明るさが最初の更新から一定。26→27 も、記録している中央の縦の線は前の縦長の画像の領域に入っていて、そこが一定。モニター側（ローカルディミング）の反応と考えられる。
+- 起動中の 2 回の `visible-removed` を、こちらのフックが処理しなかった理由は未確認（HDR 表示の設定を読み込む前だった可能性）。画像を出す前なので見た目への影響は無い。
+
+### テクスチャの先読み（段階 4、2026-12-14、実機未確認）
+- 先読みの前は、ページ移動から Present まで毎回 20〜25ms（ほぼテクスチャの作成時間）かかっていた。
+- `HdrViewTextureCache` を作り直した。
+  - テクスチャは作業用のスレッド 1 本で作る（`ID3D11Device.CreateTexture2D` は別のスレッドから呼べる。描画とスワップチェーンの操作は UI スレッドのまま）。UI スレッドでは作らない。
+  - 画像のデコードが終わった時点（`ImageViewSourceStrategy.LoadCoreAsync` の最後）で `HdrViewPresenter.RequestPrefetch` を呼び、先に作り始める。Ultra HDR の payload のキーは `ArchiveEntry` から作って渡す（画像のオブジェクトで payload が見つからないとき、ゲインマップ無しで作ってしまわないように）。
+  - ページ側の `HdrViewImageContentControl` を作ったときにも、表示用として頼む（先読みより先に作る）。
+  - 描くときにテクスチャがまだできていなければ、Present せず前の絵を出したまま待つ（`HDRVIEW: hold ... pending=[texture:...]`）。できたら描き直す。
+  - 画像は弱い参照で持ち、使われなくなった画像のテクスチャは捨てる。上限は 10 枚、768MB。捨てるのは UI スレッドだけ（描画の途中で捨てないため）。表示中の絵が使っているものは捨てない。
+  - 凍結されていない画像（ほかのスレッドから読めない）は作れないので、子ウィンドウを隠す（`upload-failed`）。
+- ログ: `HDRTEX: upload source=prefetch|demand label= kind= size= bytes= elapsed= sinceRequest=`、`evict reason=dead|lru`、`skip not-frozen`。
+- 実機確認（2026-12-14）: 依頼者の評価は「速くなった気がする」。ページ移動から Present までは、先読みの前の 22〜26ms から、ほとんどが 3〜7ms になった（`texture=0.0`）。テクスチャ 73 回のうち先読み 67 回、表示の直前 6 回、失敗 0 回。すべて `kind=2`（Ultra HDR）。20〜54ms かかった回は、速い連打や離れたページへの移動で、デコードそのものが終わっていなかった回。ページ送りのあいだの暗い更新は 0 回。HDR 表示のオフとオンの切り替え（`mode hidden reason=inactive`、作り直し）も正常に戻った。
+- 心配な点: 作業用のスレッドがテクスチャを作っている途中で子ウィンドウが壊れると、共有のデバイスが先に捨てられる可能性がある（ふだんは前倒しの準備で作ったデバイスを持ち続けるので、捨てられるのは HDR 表示をオフにしたときだけ）。
+
+### 未対応（次の段階）
+- 市松模様の背景、ページの背景の設定、Windows の「SDR コンテンツの明るさ」。
+- 表示エリアを別ウィンドウにしたとき（`MainViewWindow`）の親の付け替え。`WS_CLIPCHILDREN` を外す処理と `HdrOutputProbe` が新しい親に向かない。
+- モニターの移動、Windows の HDR の切り替え、デバイスの消失。
+- パノラマ表示（複数のコンテナが見えるとき）は未確認。
+
+
 ## 関連ドキュメント
 - 実装開始前の初期条件、ログ運用、再現手順、最初の着手順: [HANDOVER_BOOTSTRAP.md](HANDOVER_BOOTSTRAP.md)
 
@@ -341,22 +452,6 @@ dotnet build NeeView/NeeView.csproj -c Debug -p:Platform=x64 -p:BuildProjectRefe
 	- `_strategy` を null にすると `OnSourceChanged` → `strategy.OnSourceChanged()` → `RequestLoadViewSource()` の経路が途絶え、リサイクルコンテナで HDR JPEG がロード中から進まなくなる回帰が発生したため。
 	- `Content = null` だけで `DataState.None` の "Keep previous image frame" ブランチの誤画像返しは防止できる（`Content is FrameworkElement` が false になるため）。
 
-## 次エージェントへの最短指示（コピー用）
-以下をそのまま次エージェントへ渡すこと。
-
-1. この HANDOVER の「2026-12-07」と「2026-12-03」の節を最初に読む。
-2. 2026-12-03 までの変更はすべて実機確認済み。P1（ベース先出しの抑制、Host/Fallback の可視連続性）も、実機で問題が見えない状態になっている（「進捗サマリ」参照）。
-3. 高速 HDR+SDR 混在ナビゲーションを再現後、以下を実行して最新ログを再抽出する。
-	- `./tools/HdrDiag/Extract-HdrTimeline.ps1 | Tee-Object -FilePath artifacts/hdrdiag/_latest_extract_repro_agent_followup.txt`
-4. 抽出サマリで以下を確認する。
-	- `HDR transition committed reason=ready` が増えているか（HDRGEN 世代が正常に流れているか）
-	- `Suppress swapchain continuation for non-ready HDR source` の件数と時系列
-	- `aspect-mismatch-warning` が出ていないか
-	- `HDRHOLD: release reason=` が HDR→HDR で `overlap` / `next-shown` になっているか、`timeout` が出ていないか
-5. 子ウィンドウの引き継ぎ（`HDRHOLD`）と、親ウィンドウの `WS_CLIPCHILDREN` を外す処理を壊さない。どちらかを外すと、切り替え時に古い SDR 画像や黒い画面が見える症状が戻る。
-6. watchdog強制コミットは禁止（forcedCommit=false方針を維持）。
-7. ビルド確認は `dotnet build NeeView/NeeView.csproj -c Debug -p:Platform=x64 -p:BuildProjectReferences=false` を使う。
-
 ## 目的
 HDR切替で発生する黒ベタ、旧フレームちらつき、輝度ちらつきを抑止し、品質優先で表示一貫性を確保する。
 
@@ -506,18 +601,6 @@ HDR切替で発生する黒ベタ、旧フレームちらつき、輝度ちら�
 4. HDRと非HDR混在切替
 5. payload準備遅延を伴う切替
 6. Host再生成直後の初回表示
-
-## 次セッションへの指示文（コピー用）
-以下を次セッション冒頭で実行すること。
-
-1. [HANDOVER.md](HANDOVER.md) の「2026-12-03」の節を読む。P0 と P1 は完了扱い（P1 は実機上の症状が解消した状態）。
-2. 子ウィンドウの引き継ぎ（`HDRHOLD`）と、親ウィンドウの `WS_CLIPCHILDREN` を外す処理を維持する。
-3. watchdogを表示強制トリガへ戻さない（forcedCommit=false維持）。
-4. 未Ready世代を暫定表示しない。
-5. HDRでもpreviousOverlay有効化案は採用しない。
-6. 変更後は `dotnet build NeeView/NeeView.csproj -c Debug -nologo -v minimal` を実行する。
-7. 高速 HDR+SDR 混在ナビゲーションを再現し、`powershell -ExecutionPolicy Bypass -File .\\tools\\HdrDiag\\Extract-HdrTimeline.ps1` を実行する。
-8. PR説明には、体感評価とログサマリ（ready/watchdog、HDRGEN、inactive-commit-suppressed、aspect-mismatch-warning）を必ず添付する。
 
 ## 備考
 - 品質優先モードでは、未準備フレームを無理に見せないことを最優先とする。
