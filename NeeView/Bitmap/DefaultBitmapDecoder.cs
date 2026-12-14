@@ -44,6 +44,16 @@ namespace NeeView
             }
         }
 
+        /// <summary>
+        /// 埋め込まれたカラープロファイルで変換せずにデコードする。
+        /// HDRの子ウィンドウで、元の色空間のまま色を扱うために使う（HdrSourceColorProfile）。
+        /// </summary>
+        internal static BitmapSource CreateWithoutColorConversion(Stream stream, BitmapInfo? info, Size size, CancellationToken token)
+        {
+            info = info ?? BitmapInfo.Create(stream);
+            return Create(stream, BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.OnLoad, size, info, token);
+        }
+
         private static BitmapImage Create(Stream stream, BitmapCreateOptions createOption, BitmapCacheOption cacheOption, Size size, BitmapInfo info, CancellationToken token)
         {
             stream.Seek(0, SeekOrigin.Begin);

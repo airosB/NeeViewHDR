@@ -7,6 +7,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -59,6 +60,7 @@ namespace NeeView
 
         private OutputMode _outputMode = OutputMode.None;
         private float _paperWhiteNits = 80.0f;
+        private float _displayPeakNits = 80.0f;
 
         private bool _isRenderingHooked;
         private int _idleTicks;
@@ -71,6 +73,22 @@ namespace NeeView
         private string? _lastHoldDescription;
         private long _generation;
         private bool _disposed;
+        private bool _isCovering;
+        private bool _isCoverScheduled;
+        private int _coverToken;
+        private int _hideToken;
+
+        // 子ウィンドウを表示してから、ページ側のWPFの画像を消すまでの待ち時間。
+        // DWMが子ウィンドウを合成するまで待つ。160Hzで画面の書き換え3回分ほど。
+        private const int CoveringDelayMs = 20;
+
+        // ページ側のWPFの画像を戻してから、子ウィンドウを隠すまでの待ち時間。
+        // WPFが画像を描き、自分のGPUに送り終わるまで待つ。20msでは足りず、HDR表示をオフにした瞬間に背景が1回見えた。
+        private const int HideDelayMs = 60;
+
+        // 子ウィンドウを隠す前に、表示中のページの読み込みを待つ上限と、確かめる間隔。
+        private const int HideWaitLimitMs = 1000;
+        private const int HideWaitPollMs = 10;
 
         private enum OutputMode
         {
@@ -87,10 +105,39 @@ namespace NeeView
             public Vector4 MapOrigin;
             public Vector4 MapAxisY;
             public Vector4 OutputParams;
-            public Vector4 GainParams0;
-            public Vector4 GainParams1;
+
+            // ゲインマップの値。xyzがチャンネルごとの値になる。
+            // GainMin.wはゲインマップのチャンネル数（1か3）、GainMax.wは表示の余裕に合わせた掛け具合（0〜1）。
+            public Vector4 GainMin;
+            public Vector4 GainMax;
+            public Vector4 GainGamma;
+            public Vector4 GainOffsetSdr;
+            public Vector4 GainOffsetHdr;
+
+            // xは最近傍で拡大するとき1、yは透過のある画像のとき1、zはプロファイルのトーンカーブの表を使うとき1。
+            public Vector4 Flags;
             public Vector4 BackgroundSrgb;
+
+            // 画像の線形RGBから出力の線形RGB（HDR10ならBT.2020、ほかはBT.709）への行列の3行。
+            public Vector4 ToOutput0;
+            public Vector4 ToOutput1;
+            public Vector4 ToOutput2;
         }
+
+        // BT.709の線形RGBからBT.2020の線形RGBへの行列（ITU-R BT.2087）。
+        private static readonly float[] Rec709ToBt2020 =
+        {
+            0.6274f, 0.3293f, 0.0433f,
+            0.0691f, 0.9195f, 0.0114f,
+            0.0164f, 0.0880f, 0.8956f,
+        };
+
+        private static readonly float[] Identity3x3 =
+        {
+            1.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 1.0f,
+        };
 
         private readonly record struct SceneItem(HdrViewImageContentControl Control, HdrViewItemGeometry Geometry);
 
@@ -125,6 +172,72 @@ namespace NeeView
             && Config.Current.Image.Standard.IsHdrDisplayEnabled
             && TrueHdrPresentationProbe.Capability.IsReadyForSwapChainPath
             && HdrSwapChainHost.EnableExperimentalShaderPath;
+
+        /// <summary>
+        /// 子ウィンドウが画像を描いて、表示エリアを覆っているか。
+        /// 覆っているあいだ、ページ側（HdrViewImageContentControl）はWPFに画像を描かない。
+        /// 子ウィンドウの下に描いても見えないうえ、WPF用の絵を用意する手間（sRGBへの変換や、WPFのGPUへの転送）がかかるため。
+        /// </summary>
+        public static bool IsCoveringImages => Current is { } presenter && presenter._isCovering;
+
+        /// <summary>
+        /// IsCoveringImagesが変わったときに呼ばれる。
+        /// </summary>
+        public static event EventHandler? CoveringChanged;
+
+        private void SetCovering(bool covering)
+        {
+            if (_isCovering == covering)
+            {
+                return;
+            }
+
+            _isCovering = covering;
+            Write($"covering {(covering ? "on" : "off")}");
+            CoveringChanged?.Invoke(this, EventArgs.Empty);
+        }
+
+        /// <summary>
+        /// 子ウィンドウの絵が画面に出たころに、ページ側のWPFの画像を消す。
+        /// 表示した直後はDWMがまだ子ウィンドウを合成していないことがあるので、少し待つ。
+        /// </summary>
+        private void ScheduleCovering()
+        {
+            if (_isCovering || _isCoverScheduled)
+            {
+                return;
+            }
+
+            _isCoverScheduled = true;
+            var token = ++_coverToken;
+            RunAfter(CoveringDelayMs, () =>
+            {
+                if (token != _coverToken)
+                {
+                    return;
+                }
+
+                _isCoverScheduled = false;
+                if (!_disposed && !_isHidden)
+                {
+                    SetCovering(true);
+                }
+            });
+        }
+
+        private void RunAfter(int milliseconds, Action action)
+        {
+            var timer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Normal, Dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(milliseconds),
+            };
+            timer.Tick += (s, e) =>
+            {
+                timer.Stop();
+                action();
+            };
+            timer.Start();
+        }
 
         #region 子ウィンドウ
 
@@ -180,10 +293,14 @@ namespace NeeView
                 }
                 _subscriptions.Clear();
                 StopRendering();
+                _coverToken++;
+                _hideToken++;
                 if (ReferenceEquals(Current, this))
                 {
                     Current = null;
                 }
+
+                SetCovering(false);
             }
 
             base.Dispose(disposing);
@@ -423,6 +540,20 @@ namespace NeeView
                 }
             }
 
+            // 表示中のページはあるのに描ける画像が無い（削除したページの表示を止めた直後など）ときは、
+            // 背景だけの絵を出さず、前の絵をそのまま出しておく。
+            if (scene.Count == 0 && items.Count > 0)
+            {
+                var holdDescription = "no-geometry:" + string.Join(",", items.Select(e => e.PageName));
+                if (!string.Equals(holdDescription, _lastHoldDescription, StringComparison.Ordinal))
+                {
+                    _lastHoldDescription = holdDescription;
+                    Write($"hold gen={_generation} reason={reason} pending=[{holdDescription}]");
+                }
+
+                return false;
+            }
+
             var background = GetBackgroundColor();
             var description = Describe(width, height, background, scene);
             if (!_isHidden && _forcePresentTicks <= 0 && string.Equals(description, _lastDescription, StringComparison.Ordinal))
@@ -502,10 +633,12 @@ namespace NeeView
                 _isHidden = false;
                 _hiddenReason = null;
                 _forcePresentTicks = 2;
+                _hideToken++;
                 Visibility = Visibility.Visible;
                 Write($"mode visible gen={_generation}");
             }
 
+            ScheduleCovering();
             return true;
         }
 
@@ -573,23 +706,108 @@ namespace NeeView
             _lastDescription = null;
             _lastItemIds = null;
             _forcePresentTicks = 0;
-            if (!wasHidden)
-            {
-                Visibility = Visibility.Hidden;
-            }
-
             Write($"mode hidden reason={reason}");
 
-            // HDR 表示をやめたときは、テクスチャとスワップチェーンを捨てる。
-            if (reason == "inactive")
+            _coverToken++;
+            _isCoverScheduled = false;
+            if (!wasHidden)
             {
-                _textureCache.Clear();
-                _swapChain?.Dispose();
-                _swapChain = null;
-                _outputMode = OutputMode.None;
+                var token = ++_hideToken;
+                _ = HideAfterWpfImageReadyAsync(token);
+            }
+            else if (Visibility != Visibility.Visible)
+            {
+                // 子ウィンドウはもう隠れている。まだ隠している途中なら、隠したときにHideAfterWpfImageReadyAsyncが捨てる。
+                SetCovering(false);
+                ReleaseIfInactive();
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// ページ側のWPFの画像を用意してから、子ウィンドウを隠す。
+        /// </summary>
+        /// <remarks>
+        /// 先に隠すと、WPFの画像が出るまでのあいだ背景が見える。次の順で進める。
+        /// 1. 表示中のページの読み込みが終わるまで待つ。HDR表示をオフにすると、表示中のページをSDR用にデコードし直すため。
+        ///    上限はHideWaitLimitMs。読み込みに失敗したまま、子ウィンドウの絵が残り続けないようにする。
+        /// 2. 広色域の画像は、WPFに描く絵（sRGBへの変換）を描くときまで作っていないので、作業用のスレッドで先に作る。
+        /// 3. WPFの画像を戻し、WPFが描いてGPUに送り終わるころ（HideDelayMs）に子ウィンドウを隠す。
+        /// 待っているあいだは子ウィンドウが前の絵を出したままなので、待つ時間が長くても見た目は変わらない。
+        /// </remarks>
+        private async Task HideAfterWpfImageReadyAsync(int token)
+        {
+            var start = HdrPerfLog.Now;
+            var controls = new List<HdrViewImageContentControl>();
+            var pending = new List<string>();
+            while (true)
+            {
+                if (token != _hideToken || !_isHidden || _disposed)
+                {
+                    return;
+                }
+
+                controls.Clear();
+                pending.Clear();
+                string? nonPresentable = null;
+                CollectScene(controls, pending, ref nonPresentable);
+                if (pending.Count == 0)
+                {
+                    break;
+                }
+
+                if (HdrPerfLog.Since(start) >= HideWaitLimitMs)
+                {
+                    Write($"hide wait limit pending=[{string.Join(",", pending)}]");
+                    break;
+                }
+
+                await Task.Delay(HideWaitPollMs);
+            }
+
+            var loaded = HdrPerfLog.Now;
+            try
+            {
+                await Task.WhenAll(controls.Select(e => e.PrepareWpfImageAsync()));
+            }
+            catch (Exception ex)
+            {
+                Write($"hide prepare failed {ex.GetType().Name}: {ex.Message}");
+            }
+
+            if (token != _hideToken || !_isHidden || _disposed)
+            {
+                return;
+            }
+
+            SetCovering(false);
+            Write($"hide wpf-ready items={controls.Count} load={HdrPerfLog.Ms(start, loaded):0.0} prepare={HdrPerfLog.Since(loaded):0.0}");
+            RunAfter(HideDelayMs, () =>
+            {
+                if (token == _hideToken && _isHidden && !_disposed)
+                {
+                    Visibility = Visibility.Hidden;
+                    Write($"window hidden reason={_hiddenReason} elapsed={HdrPerfLog.Since(start):0.0}");
+                    ReleaseIfInactive();
+                }
+            });
+        }
+
+        /// <summary>
+        /// HDR表示をやめたときは、テクスチャとスワップチェーンを捨てる。
+        /// </summary>
+        private void ReleaseIfInactive()
+        {
+            if (_hiddenReason != "inactive")
+            {
+                return;
+            }
+
+            _textureCache.Clear();
+            _swapChain?.Dispose();
+            _swapChain = null;
+            _outputMode = OutputMode.None;
         }
 
         private Color GetBackgroundColor()
@@ -682,21 +900,29 @@ namespace NeeView
                     MapOrigin = mapOrigin,
                     MapAxisY = mapAxisY,
                     OutputParams = new Vector4((float)_outputMode, _paperWhiteNits, 0.0f, texture.Kind),
-                    GainParams0 = payload is null
-                        ? Vector4.Zero
-                        : new Vector4((float)payload.GainMapMin, (float)payload.GainMapMax, (float)Math.Max(payload.Gamma, 0.0001), (float)payload.OffsetSdr),
-                    GainParams1 = new Vector4(
-                        payload is null ? 0.0f : (float)payload.OffsetHdr,
-                        item.Control.IsNearestNeighbor ? 1.0f : 0.0f,
-                        item.Control.HasAlpha ? 1.0f : 0.0f,
-                        0.0f),
+                    Flags = new Vector4(item.Control.IsNearestNeighbor ? 1.0f : 0.0f, item.Control.HasAlpha ? 1.0f : 0.0f, texture.LutView is not null ? 1.0f : 0.0f, 0.0f),
                     BackgroundSrgb = backgroundSrgb,
                 };
+
+                var toOutput = GetOutputMatrix(texture.ColorProfile);
+                constants.ToOutput0 = new Vector4(toOutput[0], toOutput[1], toOutput[2], 0.0f);
+                constants.ToOutput1 = new Vector4(toOutput[3], toOutput[4], toOutput[5], 0.0f);
+                constants.ToOutput2 = new Vector4(toOutput[6], toOutput[7], toOutput[8], 0.0f);
+
+                if (payload is not null)
+                {
+                    constants.GainMin = new Vector4(payload.GainMapMinRgb, texture.GainChannels);
+                    constants.GainMax = new Vector4(payload.GainMapMaxRgb, GetGainMapWeight(payload));
+                    constants.GainGamma = new Vector4(Vector3.Max(payload.GammaRgb, new Vector3(0.0001f)), 0.0f);
+                    constants.GainOffsetSdr = new Vector4(payload.OffsetSdrRgb, 0.0f);
+                    constants.GainOffsetHdr = new Vector4(payload.OffsetHdrRgb, 0.0f);
+                }
 
                 _context.UpdateSubresource(in constants, _constantBuffer!, 0, 0, 0, null);
                 _context.PSSetConstantBuffer(0, _constantBuffer);
                 _context.PSSetShaderResource(0, texture.BaseView);
                 _context.PSSetShaderResource(1, texture.GainView ?? texture.BaseView);
+                _context.PSSetShaderResource(2, texture.LutView ?? texture.BaseView);
                 _context.Draw(3, 0);
             }
 
@@ -848,7 +1074,51 @@ namespace NeeView
                 _outputMode = ApplyColorSpace(_swapChain);
             }
 
-            Write($"swapchain created format={swapChainDesc.Format} size={swapChainDesc.Width}x{swapChainDesc.Height} out={_outputMode} paperWhite={_paperWhiteNits:0.0}");
+            Write($"swapchain created format={swapChainDesc.Format} size={swapChainDesc.Width}x{swapChainDesc.Height} out={_outputMode} paperWhite={_paperWhiteNits:0.0} peak={_displayPeakNits:0.0} headroom={GetDisplayHeadroomLog2():0.###}");
+        }
+
+        /// <summary>
+        /// 画像の線形RGBから出力の線形RGBへの行列。HDR10はBT.2020、scRGBとSDRはBT.709の原色になる。
+        /// プロファイルが無い画像はsRGB（BT.709の原色）として扱う。
+        /// </summary>
+        private float[] GetOutputMatrix(HdrSourceColorProfile? profile)
+        {
+            if (_outputMode == OutputMode.Hdr10)
+            {
+                return profile?.ToBt2020 ?? Rec709ToBt2020;
+            }
+
+            return profile?.ToRec709 ?? Identity3x3;
+        }
+
+        /// <summary>
+        /// 表示の余裕。SDRの白に対して、モニターが何倍まで明るくできるかのlog2になる。
+        /// </summary>
+        private float GetDisplayHeadroomLog2()
+        {
+            if (_outputMode != OutputMode.Hdr10 && _outputMode != OutputMode.ScRgb)
+            {
+                return 0.0f;
+            }
+
+            return MathF.Max(MathF.Log2(_displayPeakNits / _paperWhiteNits), 0.0f);
+        }
+
+        /// <summary>
+        /// ゲインマップをどれだけ掛けるか（0〜1）。表示の余裕とHDRCapacityMin / Maxから決める（Ultra HDRの仕様）。
+        /// モニターが出せない明るさまでゲインを掛けると、明るい色がモニター側でチャンネルごとに頭打ちになり、白っぽくなる。
+        /// </summary>
+        private float GetGainMapWeight(UltraHdrImageProcessor.UltraHdrGpuPayload payload)
+        {
+            var headroom = GetDisplayHeadroomLog2();
+            var min = (float)payload.HdrCapacityMin;
+            var max = (float)payload.HdrCapacityMax;
+            if (max <= min)
+            {
+                return headroom >= max ? 1.0f : 0.0f;
+            }
+
+            return Math.Clamp((headroom - min) / (max - min), 0.0f, 1.0f);
         }
 
         private OutputMode ApplyColorSpace(IDXGISwapChain1 swapChain)
@@ -863,10 +1133,17 @@ namespace NeeView
 
                 var profile = HdrDisplayEnvironment.GetCurrentProfile();
                 _paperWhiteNits = MathF.Max(profile.PaperWhiteNits, 80.0f);
+                _displayPeakNits = profile.PeakBrightnessNits;
                 var outputIsHdr = profile.IsAdvancedColorEnabled;
                 if (HdrSwapChainHost.TryGetOutputDescription(swapChain, out var outputDescription))
                 {
                     outputIsHdr = HdrSwapChainHost.IsHdrOutputColorSpace(outputDescription.ColorSpace);
+                    if (outputDescription.MaxLuminance > 0.0f)
+                    {
+                        _displayPeakNits = outputDescription.MaxLuminance;
+                    }
+
+                    Write($"output colorspace={outputDescription.ColorSpace} bits={outputDescription.BitsPerColor} maxNits={outputDescription.MaxLuminance:0.0} minNits={outputDescription.MinLuminance:0.0000} maxFullFrameNits={outputDescription.MaxFullFrameLuminance:0.0}");
                 }
 
                 var format = swapChain.Description1.Format;
@@ -981,10 +1258,11 @@ PS_INPUT main(uint vertexId : SV_VertexID)
         // シェーダーのソースには ASCII 以外の文字を入れない。
         // 日本語のコメントがあるとコンパイラに渡る長さがずれ、ソースの末尾が切れてコンパイルに失敗する。
         // outputParams.x: 0 None, 1 Sdr, 2 ScRgb, 3 Hdr10 (OutputMode)
-        // outputParams.w: 0 linear float, 1 sRGB 8bit, 2 Ultra HDR (sRGB 8bit + gain map) (HdrViewTexture.Kind)
+        // outputParams.w: 0 linear float, 1 encoded 8/16bit, 2 Ultra HDR (encoded 8bit + gain map) (HdrViewTexture.Kind)
         private const string PixelShaderSource = @"
 Texture2D baseTexture : register(t0);
 Texture2D gainTexture : register(t1);
+Texture2D trcTexture : register(t2);
 SamplerState linearSampler : register(s0);
 SamplerState pointSampler : register(s1);
 cbuffer ItemConstants : register(b0)
@@ -993,16 +1271,35 @@ cbuffer ItemConstants : register(b0)
     float4 mapOrigin;
     float4 mapAxisY;
     float4 outputParams;
-    float4 gainParams0;
-    float4 gainParams1;
+    float4 gainMin;
+    float4 gainMax;
+    float4 gainGamma;
+    float4 gainOffsetSdr;
+    float4 gainOffsetHdr;
+    float4 flags;
     float4 backgroundSrgb;
+    float4 toOutput0;
+    float4 toOutput1;
+    float4 toOutput2;
 };
+
+static const float TrcLutSize = 4096.0;
 
 float3 SrgbToLinear(float3 c)
 {
     float3 low = c / 12.92;
     float3 high = pow((c + 0.055) / 1.055, 2.4);
     return lerp(low, high, step(0.04045, c));
+}
+
+// Tone curve of the embedded ICC profile (one table per channel in r, g, b).
+float3 ProfileToLinear(float3 c)
+{
+    float3 x = saturate(c) * ((TrcLutSize - 1.0) / TrcLutSize) + (0.5 / TrcLutSize);
+    return float3(
+        trcTexture.SampleLevel(linearSampler, float2(x.r, 0.5), 0).r,
+        trcTexture.SampleLevel(linearSampler, float2(x.g, 0.5), 0).g,
+        trcTexture.SampleLevel(linearSampler, float2(x.b, 0.5), 0).b);
 }
 
 float3 Rec709ToRec2020(float3 c)
@@ -1039,7 +1336,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
     float2 sampleUv = lerp(uvRect.xy, uvRect.zw, st);
     float4 sampled;
-    if (gainParams1.y > 0.5)
+    if (flags.x > 0.5)
     {
         sampled = baseTexture.Sample(pointSampler, sampleUv);
     }
@@ -1048,65 +1345,81 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         sampled = baseTexture.Sample(linearSampler, sampleUv);
     }
 
+    float mode = outputParams.x;
     float kind = outputParams.w;
-    float3 linear709;
+    bool hasAlpha = flags.y > 0.5;
+    bool useProfile = flags.z > 0.5;
+
+    // Linear RGB in the primaries of the source image.
+    // Without a profile the source is sRGB; then alpha is blended in the encoded values (same as WPF).
+    float3 sourceLinear;
     if (kind < 0.5)
     {
-        linear709 = max(sampled.rgb, 0.0);
-        if (gainParams1.z > 0.5)
-        {
-            linear709 = lerp(SrgbToLinear(backgroundSrgb.rgb), linear709, saturate(sampled.a));
-        }
+        sourceLinear = max(sampled.rgb, 0.0);
     }
     else
     {
-        float3 srgb = saturate(sampled.rgb);
-        if (gainParams1.z > 0.5)
+        float3 encoded = saturate(sampled.rgb);
+        if (hasAlpha && !useProfile)
         {
-            srgb = lerp(backgroundSrgb.rgb, srgb, saturate(sampled.a));
+            encoded = lerp(backgroundSrgb.rgb, encoded, saturate(sampled.a));
         }
 
-        linear709 = SrgbToLinear(srgb);
+        sourceLinear = useProfile ? ProfileToLinear(encoded) : SrgbToLinear(encoded);
 
         if (kind > 1.5)
         {
-            float gainValue = gainTexture.Sample(linearSampler, sampleUv).r;
-            float gainMin = gainParams0.x;
-            float gainMax = gainParams0.y;
-            float gamma = max(gainParams0.z, 0.0001);
-            float offsetSdr = gainParams0.w;
-            float offsetHdr = gainParams1.x;
-
-            float weight = gamma == 1.0 ? gainValue : pow(gainValue, gamma);
-            float gainLog2 = gainMin + (gainMax - gainMin) * weight;
-            float scale = exp2(gainLog2);
-            linear709 = max((linear709 + offsetSdr) * scale - offsetHdr, 0.0);
-            linear709 = min(linear709, 125.0);
+            // Ultra HDR gain map, applied in the color space of the base image (per channel when the gain map has 3 channels).
+            // gainMin.w: gain map channel count. gainMax.w: weight from the display headroom (0..1).
+            float4 gainSample = gainTexture.Sample(linearSampler, sampleUv);
+            float3 gainValue = gainMin.w > 1.5 ? gainSample.rgb : gainSample.rrr;
+            float3 recovery = pow(saturate(gainValue), 1.0 / max(gainGamma.rgb, 0.0001));
+            float3 logBoost = lerp(gainMin.rgb, gainMax.rgb, recovery);
+            float3 scale = exp2(logBoost * gainMax.w);
+            sourceLinear = max((sourceLinear + gainOffsetSdr.rgb) * scale - gainOffsetHdr.rgb, 0.0);
+            sourceLinear = min(sourceLinear, 125.0);
         }
     }
 
+    // Convert to the output primaries (BT.2020 for HDR10, BT.709 for scRGB and SDR).
+    // scRGB keeps colors outside BT.709 as negative values, so the gamut is not clipped.
+    float3 outputLinear = float3(
+        dot(toOutput0.xyz, sourceLinear),
+        dot(toOutput1.xyz, sourceLinear),
+        dot(toOutput2.xyz, sourceLinear));
+
+    if (hasAlpha && (useProfile || kind < 0.5))
+    {
+        float3 background = SrgbToLinear(backgroundSrgb.rgb);
+        if (mode > 2.5)
+        {
+            background = Rec709ToRec2020(background);
+        }
+
+        outputLinear = lerp(background, outputLinear, saturate(sampled.a));
+    }
+
     float paperWhiteNits = max(outputParams.y, 80.0);
-    float mode = outputParams.x;
     if (mode > 2.5)
     {
-        float3 nits2020 = Rec709ToRec2020(linear709) * paperWhiteNits;
-        return float4(LinearNitsToPq(nits2020), 1.0);
+        return float4(LinearNitsToPq(max(outputLinear, 0.0) * paperWhiteNits), 1.0);
     }
 
     if (mode > 1.5)
     {
         // scRGB: 1.0 is 80 nits.
-        return float4(linear709 * (paperWhiteNits / 80.0), 1.0);
+        return float4(outputLinear * (paperWhiteNits / 80.0), 1.0);
     }
 
     // SDR output: compress highlights above SDR white, then gamma-encode.
-    float peak = max(linear709.r, max(linear709.g, linear709.b));
+    outputLinear = max(outputLinear, 0.0);
+    float peak = max(outputLinear.r, max(outputLinear.g, outputLinear.b));
     if (peak > 1.0)
     {
-        linear709 = linear709 / (1.0 + linear709);
+        outputLinear = outputLinear / (1.0 + outputLinear);
     }
 
-    return float4(pow(saturate(linear709), 1.0 / 2.2), 1.0);
+    return float4(pow(saturate(outputLinear), 1.0 / 2.2), 1.0);
 }";
 
         #endregion
@@ -1146,6 +1459,23 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         public int Kind { get; }
 
         public UltraHdrImageProcessor.UltraHdrGpuPayload? Payload { get; }
+
+        /// <summary>
+        /// ゲインマップのチャンネル数。1ならR8、3ならBGRAのテクスチャになる。ゲインマップが無ければ0。
+        /// </summary>
+        public int GainChannels { get; init; }
+
+        /// <summary>
+        /// 画像のプロファイル。nullならsRGBとして扱う。
+        /// </summary>
+        public HdrSourceColorProfile? ColorProfile { get; init; }
+
+        /// <summary>
+        /// プロファイルのトーンカーブの表（HdrSourceColorProfile.TrcLutSize x 1）。ColorProfileがnullなら無い。
+        /// </summary>
+        public ID3D11Texture2D? LutTexture { get; init; }
+        public ID3D11ShaderResourceView? LutView { get; init; }
+
         public int Width { get; }
         public int Height { get; }
         public long Bytes { get; }
@@ -1157,6 +1487,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             BaseTexture.Dispose();
             GainView?.Dispose();
             GainTexture?.Dispose();
+            LutView?.Dispose();
+            LutTexture?.Dispose();
         }
     }
 
@@ -1476,7 +1808,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
                 if (texture is not null)
                 {
-                    HdrPerfLog.WriteTagged("HDRTEX", $"upload source={entry.Source} label={entry.Label} kind={texture.Kind} size={texture.Width}x{texture.Height} bytes={texture.Bytes / (1024 * 1024)}MB elapsed={HdrPerfLog.Since(start):0.0} sinceRequest={HdrPerfLog.Since(entry.RequestedAt):0.0}");
+                    HdrPerfLog.WriteTagged("HDRTEX", $"upload source={entry.Source} label={entry.Label} kind={texture.Kind} gain={texture.GainChannels} size={texture.Width}x{texture.Height} bytes={texture.Bytes / (1024 * 1024)}MB elapsed={HdrPerfLog.Since(start):0.0} sinceRequest={HdrPerfLog.Since(entry.RequestedAt):0.0}");
                 }
 
                 Uploaded?.Invoke();
@@ -1485,28 +1817,97 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
         private static HdrViewTexture Upload(ID3D11Device device, BitmapSource bitmap, string? payloadKey)
         {
-            if (HdrSwapChainHost.TryGetUltraHdrPayload(bitmap, payloadKey, out var payload) && payload is not null)
+            // sRGBでないプロファイルの画像は、変換していない画素とトーンカーブの表を送り、GPUで色空間を変える。
+            var source = bitmap;
+            ID3D11Texture2D? lutTexture = null;
+            ID3D11ShaderResourceView? lutView = null;
+            if (HdrSourceColorProfile.TryGet(bitmap, out var raw, out var colorProfile))
             {
-                var (baseTexture, baseView, baseBytes) = CreateBgra8Texture(device, bitmap);
-                var gain = payload.GainMapBitmap.Format == PixelFormats.Gray8
-                    ? payload.GainMapBitmap
-                    : new FormatConvertedBitmap(payload.GainMapBitmap, PixelFormats.Gray8, null, 0);
-                var gainRowPitch = (uint)gain.PixelWidth;
-                var gainBuffer = new byte[gain.PixelWidth * gain.PixelHeight];
-                gain.CopyPixels(gainBuffer, (int)gainRowPitch, 0);
-                var (gainTexture, gainView) = CreateTexture(device, gainBuffer, gainRowPitch, gain.PixelWidth, gain.PixelHeight, Format.R8_UNorm);
-                return new HdrViewTexture(baseTexture, baseView, gainTexture, gainView, 2, payload, bitmap.PixelWidth, bitmap.PixelHeight, baseBytes + gainBuffer.Length);
+                source = raw;
+                var lutRowPitch = (uint)(HdrSourceColorProfile.TrcLutSize * 4 * sizeof(float));
+                (lutTexture, lutView) = CreateTexture(device, colorProfile.TrcLut, lutRowPitch, HdrSourceColorProfile.TrcLutSize, 1, Format.R32G32B32A32_Float);
+            }
+            else
+            {
+                colorProfile = null;
             }
 
-            if (bitmap.Format == PixelFormats.Rgba128Float)
+            try
             {
-                var (halfData, rowPitch) = HdrSwapChainHost.CreateHalfBuffer(bitmap);
-                var (texture, view) = CreateTexture(device, halfData, rowPitch, bitmap.PixelWidth, bitmap.PixelHeight, Format.R16G16B16A16_Float);
-                return new HdrViewTexture(texture, view, null, null, 0, null, bitmap.PixelWidth, bitmap.PixelHeight, (long)rowPitch * bitmap.PixelHeight);
+                if (HdrSwapChainHost.TryGetUltraHdrPayload(bitmap, payloadKey, out var payload) && payload is not null)
+                {
+                    var (baseTexture, baseView, baseBytes) = CreateEncodedTexture(device, source);
+                    var gain = payload.GainMapBitmap;
+                    if (payload.IsMultiChannel)
+                    {
+                        // RGBのゲインマップは、チャンネルごとに別のゲインを持つので3チャンネルのまま送る。
+                        var (gainTexture, gainView, gainBytes) = CreateBgra8Texture(device, gain);
+                        return new HdrViewTexture(baseTexture, baseView, gainTexture, gainView, 2, payload, bitmap.PixelWidth, bitmap.PixelHeight, baseBytes + gainBytes)
+                        {
+                            GainChannels = 3,
+                            ColorProfile = colorProfile,
+                            LutTexture = lutTexture,
+                            LutView = lutView,
+                        };
+                    }
+                    else
+                    {
+                        var gainRowPitch = (uint)gain.PixelWidth;
+                        var gainBuffer = new byte[gain.PixelWidth * gain.PixelHeight];
+                        gain.CopyPixels(gainBuffer, (int)gainRowPitch, 0);
+                        var (gainTexture, gainView) = CreateTexture(device, gainBuffer, gainRowPitch, gain.PixelWidth, gain.PixelHeight, Format.R8_UNorm);
+                        return new HdrViewTexture(baseTexture, baseView, gainTexture, gainView, 2, payload, bitmap.PixelWidth, bitmap.PixelHeight, baseBytes + gainBuffer.Length)
+                        {
+                            GainChannels = 1,
+                            ColorProfile = colorProfile,
+                            LutTexture = lutTexture,
+                            LutView = lutView,
+                        };
+                    }
+                }
+
+                if (source.Format == PixelFormats.Rgba128Float)
+                {
+                    lutView?.Dispose();
+                    lutTexture?.Dispose();
+                    var (halfData, rowPitch) = HdrSwapChainHost.CreateHalfBuffer(source);
+                    var (texture, view) = CreateTexture(device, halfData, rowPitch, source.PixelWidth, source.PixelHeight, Format.R16G16B16A16_Float);
+                    return new HdrViewTexture(texture, view, null, null, 0, null, source.PixelWidth, source.PixelHeight, (long)rowPitch * source.PixelHeight);
+                }
+
+                var (sdrTexture, sdrView, sdrBytes) = CreateEncodedTexture(device, source);
+                return new HdrViewTexture(sdrTexture, sdrView, null, null, 1, null, bitmap.PixelWidth, bitmap.PixelHeight, sdrBytes)
+                {
+                    ColorProfile = colorProfile,
+                    LutTexture = lutTexture,
+                    LutView = lutView,
+                };
+            }
+            catch
+            {
+                lutView?.Dispose();
+                lutTexture?.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// トーンカーブで符号化された画素（sRGBや、プロファイルの色空間の8ビットか16ビット）のテクスチャを作る。
+        /// 16ビットの画像は16ビットのまま送る。8ビットに丸めると、なめらかな階調に段が付く。
+        /// </summary>
+        private static (ID3D11Texture2D Texture, ID3D11ShaderResourceView View, long Bytes) CreateEncodedTexture(ID3D11Device device, BitmapSource bitmap)
+        {
+            if (bitmap.Format.BitsPerPixel <= 32 || bitmap.Format == PixelFormats.Rgba128Float || bitmap.Format == PixelFormats.Prgba128Float || bitmap.Format == PixelFormats.Rgb128Float)
+            {
+                return CreateBgra8Texture(device, bitmap);
             }
 
-            var (sdrTexture, sdrView, sdrBytes) = CreateBgra8Texture(device, bitmap);
-            return new HdrViewTexture(sdrTexture, sdrView, null, null, 1, null, bitmap.PixelWidth, bitmap.PixelHeight, sdrBytes);
+            var rgba64 = bitmap.Format == PixelFormats.Rgba64 ? bitmap : new FormatConvertedBitmap(bitmap, PixelFormats.Rgba64, null, 0);
+            var rowPitch = checked((uint)(rgba64.PixelWidth * 8));
+            var data = new ushort[checked(rgba64.PixelWidth * 4 * rgba64.PixelHeight)];
+            rgba64.CopyPixels(data, (int)rowPitch, 0);
+            var (texture, view) = CreateTexture(device, data, rowPitch, rgba64.PixelWidth, rgba64.PixelHeight, Format.R16G16B16A16_UNorm);
+            return (texture, view, (long)rowPitch * rgba64.PixelHeight);
         }
 
         private static (ID3D11Texture2D Texture, ID3D11ShaderResourceView View, long Bytes) CreateBgra8Texture(ID3D11Device device, BitmapSource bitmap)

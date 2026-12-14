@@ -23,6 +23,13 @@ namespace NeeView
         private const uint QdcOnlyActivePaths = 0x00000002;
         private const int ErrorSuccess = 0;
         private const int DisplayConfigDeviceInfoGetAdvancedColorInfo = 9;
+        private const int DisplayConfigDeviceInfoGetSourceName = 1;
+        private const int DisplayConfigDeviceInfoGetSdrWhiteLevel = 11;
+
+        // SDRの白の明るさを読めなかったときの値（ITU-R BT.2408の基準の白）。
+        private const float DefaultSdrWhiteNits = 203.0f;
+
+        private static IntPtr _mainWindowHandle;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct Luid
@@ -117,6 +124,58 @@ namespace NeeView
         [DllImport("user32.dll")]
         private static extern int DisplayConfigGetDeviceInfo(ref DisplayConfigGetAdvancedColorInfo requestPacket);
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DisplayConfigSourceDeviceName
+        {
+            public DisplayConfigDeviceInfoHeader Header;
+
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string ViewGdiDeviceName;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DisplayConfigSdrWhiteLevel
+        {
+            public DisplayConfigDeviceInfoHeader Header;
+
+            // 1000で80nitsになる単位。
+            public uint SdrWhiteLevel;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct MonitorInfoEx
+        {
+            public uint Size;
+            public NativeRect Monitor;
+            public NativeRect Work;
+            public uint Flags;
+
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string DeviceName;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern int DisplayConfigGetDeviceInfo(ref DisplayConfigSourceDeviceName requestPacket);
+
+        [DllImport("user32.dll")]
+        private static extern int DisplayConfigGetDeviceInfo(ref DisplayConfigSdrWhiteLevel requestPacket);
+
+        [DllImport("user32.dll", EntryPoint = "MonitorFromWindow")]
+        private static extern IntPtr NativeMonitorFromWindow(IntPtr hwnd, uint flags);
+
+        [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW", CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfoEx info);
+
         /// <summary>
         /// いずれかの有効ディスプレイで Advanced Color(HDR) が有効なら true。
         /// </summary>
@@ -141,9 +200,126 @@ namespace NeeView
 
             // Conservative defaults for desktop HDR/SDR behavior.
             var peakNits = enabled ? (bitsPerChannel >= 10 ? 1000.0f : 600.0f) : 203.0f;
-            var paperWhite = enabled ? 203.0f : 80.0f;
+
+            // HDR表示中のSDRの白は、Windowsの「SDRコンテンツの明るさ」に合わせる。
+            // Windowsが描くSDRの部品（NeeViewのメニューやほかのアプリ）と、SDRの画像の白が同じ明るさになる。
+            var paperWhite = 80.0f;
+            if (enabled)
+            {
+                if (TryGetSdrWhiteLevelNits(out var sdrWhite, out var sdrDetail))
+                {
+                    paperWhite = sdrWhite;
+                }
+                else
+                {
+                    paperWhite = DefaultSdrWhiteNits;
+                }
+
+                detail = $"{detail}, sdrWhite=({sdrDetail})";
+            }
+
             profile = new HdrDisplayProfile(enabled, bitsPerChannel, peakNits, paperWhite, detail);
             return true;
+        }
+
+        /// <summary>
+        /// メインウィンドウがいるモニターの、Windowsの「SDRコンテンツの明るさ」（SDRの白の明るさ）をnitsで読む。
+        /// </summary>
+        private static bool TryGetSdrWhiteLevelNits(out float nits, out string detail)
+        {
+            nits = DefaultSdrWhiteNits;
+            try
+            {
+                // メインウィンドウにはUIスレッドからしか触れないので、UIスレッドで読めたハンドルを覚えておき、ほかのスレッドではそれを使う。
+                var app = App.Current;
+                if (app is not null && app.Dispatcher.CheckAccess() && app.MainWindow is { } mainWindow)
+                {
+                    _mainWindowHandle = new WindowInteropHelper(mainWindow).Handle;
+                }
+
+                var hwnd = _mainWindowHandle;
+                if (hwnd == IntPtr.Zero)
+                {
+                    detail = "no-window";
+                    return false;
+                }
+
+                const uint monitorDefaultToNearest = 2;
+                var monitor = NativeMonitorFromWindow(hwnd, monitorDefaultToNearest);
+                var monitorInfo = new MonitorInfoEx() { Size = (uint)Marshal.SizeOf<MonitorInfoEx>() };
+                if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref monitorInfo))
+                {
+                    detail = "no-monitor";
+                    return false;
+                }
+
+                var result = GetDisplayConfigBufferSizes(QdcOnlyActivePaths, out var pathCount, out var modeCount);
+                if (result != ErrorSuccess || pathCount == 0)
+                {
+                    detail = $"buffer-sizes result={result}";
+                    return false;
+                }
+
+                var paths = new DisplayConfigPathInfo[pathCount];
+                var modes = new DisplayConfigModeInfoDummy[Math.Max(modeCount, 1u)];
+                result = QueryDisplayConfig(QdcOnlyActivePaths, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero);
+                if (result != ErrorSuccess)
+                {
+                    detail = $"query result={result}";
+                    return false;
+                }
+
+                for (int i = 0; i < pathCount; i++)
+                {
+                    var sourceName = new DisplayConfigSourceDeviceName()
+                    {
+                        Header = new DisplayConfigDeviceInfoHeader()
+                        {
+                            Type = DisplayConfigDeviceInfoGetSourceName,
+                            Size = (uint)Marshal.SizeOf<DisplayConfigSourceDeviceName>(),
+                            AdapterId = paths[i].SourceInfo.AdapterId,
+                            Id = paths[i].SourceInfo.Id,
+                        },
+                    };
+
+                    if (DisplayConfigGetDeviceInfo(ref sourceName) != ErrorSuccess
+                        || !string.Equals(sourceName.ViewGdiDeviceName, monitorInfo.DeviceName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    var whiteLevel = new DisplayConfigSdrWhiteLevel()
+                    {
+                        Header = new DisplayConfigDeviceInfoHeader()
+                        {
+                            Type = DisplayConfigDeviceInfoGetSdrWhiteLevel,
+                            Size = (uint)Marshal.SizeOf<DisplayConfigSdrWhiteLevel>(),
+                            AdapterId = paths[i].TargetInfo.AdapterId,
+                            Id = paths[i].TargetInfo.Id,
+                        },
+                    };
+
+                    result = DisplayConfigGetDeviceInfo(ref whiteLevel);
+                    if (result != ErrorSuccess || whiteLevel.SdrWhiteLevel == 0)
+                    {
+                        detail = $"{monitorInfo.DeviceName} white-level result={result} value={whiteLevel.SdrWhiteLevel}";
+                        return false;
+                    }
+
+                    // Windowsの設定の範囲は80〜480nits。
+                    nits = Math.Clamp(whiteLevel.SdrWhiteLevel / 1000.0f * 80.0f, 80.0f, 480.0f);
+                    detail = $"{monitorInfo.DeviceName} level={whiteLevel.SdrWhiteLevel} nits={nits:0.0}";
+                    return true;
+                }
+
+                detail = $"{monitorInfo.DeviceName} path-not-found";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                detail = $"error {ex.GetType().Name}: {ex.Message}";
+                return false;
+            }
         }
 
         public static bool IsAdvancedColorEnabled(out string detail)

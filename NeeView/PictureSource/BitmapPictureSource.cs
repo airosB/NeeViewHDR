@@ -80,7 +80,9 @@ namespace NeeView
                 decodeStream.Seek(0, SeekOrigin.Begin);
             }
 
-            BitmapSource bitmapSource = _bitmapFactory.CreateBitmapSource(decodeStream, PictureInfo?.BitmapInfo, size, setting, token);
+            BitmapSource? rawBitmap = null;
+            BitmapSource bitmapSource = (shouldTryGpuPayload ? TryCreateWideGamutBitmap(decodeStream, size, token, out rawBitmap) : null)
+                ?? _bitmapFactory.CreateBitmapSource(decodeStream, PictureInfo?.BitmapInfo, size, setting, token);
 
             if (_cachedHdrRequested != isHdrDisplayRequested || _cachedAdvancedColorEnabled != displayProfile.IsAdvancedColorEnabled)
             {
@@ -136,7 +138,7 @@ namespace NeeView
             }
 
             // 色情報とBPP設定。
-            PictureInfo?.SetPixelInfo(bitmapSource);
+            PictureInfo?.SetPixelInfo(rawBitmap ?? bitmapSource);
 
             if (bitmapSource.Format == PixelFormats.Rgba128Float)
             {
@@ -144,6 +146,87 @@ namespace NeeView
             }
 
             return bitmapSource;
+        }
+
+        /// <summary>
+        /// sRGBでないICCプロファイル（Display P3、BT.2020など）が埋め込まれた画像を、HDR表示のためにデコードする。
+        /// </summary>
+        /// <remarks>
+        /// デコードは1回だけで、プロファイルによる変換はしない。変換していない画素はHDRの子ウィンドウが使い、
+        /// GPUで元の色空間から出力の色空間に変換する（sRGBに押し込まないので、広い色域が残る）。
+        /// 戻り値はWPFに描く絵で、変換していない画素をsRGBに変換するColorConvertedBitmapになる。
+        /// 変換はWPFが実際に描くとき（子ウィンドウを隠したときなど）まで行われない。
+        /// 画像エフェクトが有効なときはWPFで描くことが分かっているので、ここで先に変換しておく。
+        /// 対象でない画像や、読めないプロファイルのときはnullを返し、ふだんのデコードに任せる。
+        /// </remarks>
+        private BitmapSource? TryCreateWideGamutBitmap(Stream stream, Size size, CancellationToken token, out BitmapSource? rawBitmap)
+        {
+            rawBitmap = null;
+            if (!stream.CanSeek)
+            {
+                return null;
+            }
+
+            try
+            {
+                stream.Seek(0, SeekOrigin.Begin);
+                if (new WebPBitmapDecoder().CheckFormat(stream))
+                {
+                    return null;
+                }
+
+                stream.Seek(0, SeekOrigin.Begin);
+                if (!HdrSourceColorProfile.TryRead(stream, out var colorContext, out var profile, out var reason) || profile is null || colorContext is null)
+                {
+                    if (reason != "no-profile")
+                    {
+                        Trace.WriteLine($"HDR: Wide gamut profile not used. Entry={ArchiveEntry.EntryLastName}, reason={reason}");
+                    }
+
+                    return null;
+                }
+
+                if (profile.IsSrgbEquivalent)
+                {
+                    return null;
+                }
+
+                stream.Seek(0, SeekOrigin.Begin);
+                var raw = DefaultBitmapDecoder.CreateWithoutColorConversion(stream, PictureInfo?.BitmapInfo, size, token);
+                token.ThrowIfCancellationRequested();
+
+                var displayFormat = raw.Format == PixelFormats.Bgr32 || raw.Format == PixelFormats.Rgb24 || raw.Format == PixelFormats.Rgb48 ? PixelFormats.Bgr32 : PixelFormats.Bgra32;
+                BitmapSource display = new ColorConvertedBitmap(raw, colorContext, new ColorContext(displayFormat), displayFormat);
+                display.Freeze();
+                if (Config.Current.ImageEffect.IsEnabled)
+                {
+                    var cached = new CachedBitmap(display, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+                    cached.Freeze();
+                    display = cached;
+                }
+
+                HdrSourceColorProfile.Register(display, raw, profile);
+                rawBitmap = raw;
+                Trace.WriteLine($"HDR: Wide gamut source Entry={ArchiveEntry.EntryLastName}, raw={raw.Format} {raw.PixelWidth}x{raw.PixelHeight}, display={displayFormat}, {profile}, reason={reason}");
+                return display;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (OutOfMemoryException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"HDR: Wide gamut decode failed. Entry={ArchiveEntry.EntryLastName}, Error={ex.GetType().Name}: {ex.Message}");
+                return null;
+            }
+            finally
+            {
+                stream.Seek(0, SeekOrigin.Begin);
+            }
         }
 
         public async Task<byte[]> CreateImageAsync(IStreamSource streamSource, Size size, BitmapCreateSetting setting, BitmapImageFormat format, int quality, CancellationToken token)

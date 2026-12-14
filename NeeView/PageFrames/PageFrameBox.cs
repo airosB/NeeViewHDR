@@ -400,7 +400,12 @@ namespace NeeView.PageFrames
 
         private LinkedListNode<PageFrameContainer> SelectTargetNode()
         {
-            return _rectMath.GetViewContainer(_viewBox.Rect, _pageFrameAlignment) ?? _containers.CollectNode().First();
+            // HDR表示のときは選択中のコンテナ以外を操作できない状態にしている（KeepOnlyContainerVisible）ので、
+            // 選択中のコンテナが消えるとGetViewContainerは候補を見つけられない（末尾のページを削除したときなど）。
+            // そのときは、操作できない状態でもページのコンテナを選ぶ。このあとの移動で、改めて移動先が選ばれる。
+            return _rectMath.GetViewContainer(_viewBox.Rect, _pageFrameAlignment)
+                ?? _containers.CollectNode<PageFrameContent>().FirstOrDefault()
+                ?? _containers.CollectNode().First();
         }
 
         private void Context_SizeChanging(object? sender, SizeChangedEventArgs e)

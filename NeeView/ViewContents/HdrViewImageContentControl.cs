@@ -1,6 +1,7 @@
 using NeeView.PageFrames;
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -11,14 +12,18 @@ namespace NeeView
     /// <summary>
     /// 表示エリア全体を覆う子ウィンドウ（HdrViewPresenter）で描く画像のページ。
     /// 画像そのものは子ウィンドウが描く。このコントロールは、何をどこに描くかを子ウィンドウに渡す。
-    /// 子ウィンドウを隠すとき（画像以外のページが混ざったときなど）に備えて、WPF にも同じ画像を描いておく。
-    /// 子ウィンドウが出ているあいだは、WPF の絵は子ウィンドウの下に隠れて見えない。
+    /// 子ウィンドウを隠すとき（画像以外のページが混ざったとき、画像エフェクトが有効なときなど）は、WPFに同じ画像を描く。
+    /// 子ウィンドウが画像を描いているあいだ（HdrViewPresenter.IsCoveringImages）は、WPFには画像を描かない。
+    /// 下に描いても隠れて見えないうえ、広色域の画像ではWPF用にsRGBへ変換する手間がかかるため。
     /// </summary>
     public class HdrViewImageContentControl : ImageContentControl
     {
         private readonly BitmapSource _bitmap;
         private readonly List<Transform> _watchedTransforms = new();
         private Rectangle? _rectangle;
+        private Brush? _imageBrush;
+        private bool _isCoveringSubscribed;
+        private Task? _prepareTask;
         private Rect _viewbox;
         private bool _disposed;
 
@@ -37,11 +42,13 @@ namespace NeeView
             Loaded += (s, e) =>
             {
                 WatchAncestorTransforms();
+                SubscribeCovering();
                 RequestRender("item-loaded");
             };
             Unloaded += (s, e) =>
             {
                 UnwatchAncestorTransforms();
+                UnsubscribeCovering();
                 RequestRender("item-unloaded");
             };
             IsVisibleChanged += (s, e) => RequestRender("item-visible");
@@ -69,13 +76,95 @@ namespace NeeView
         {
             // 基底クラスのコンストラクタから呼ばれるので、この時点ではこのクラスのフィールドはまだ初期化されていない。
             _viewbox = viewbox;
+            _imageBrush = BrushImageContentTools.CreateImageBrush(CreateWpfImageSource((BitmapSource)imageSource), viewbox, Stretch.Uniform);
             _rectangle = new Rectangle()
             {
-                Fill = BrushImageContentTools.CreateImageBrush(CreateWpfImageSource((BitmapSource)imageSource), viewbox, Stretch.Uniform),
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 VerticalAlignment = VerticalAlignment.Stretch,
             };
+            UpdateFill();
             return new TargetElement(_rectangle, _rectangle);
+        }
+
+        /// <summary>
+        /// 子ウィンドウが画像を描いているあいだは、WPFには画像を描かない。
+        /// 透明で塗るのは、画像を描かないときもマウスの操作を同じように受け取るため。
+        /// </summary>
+        private void UpdateFill()
+        {
+            if (_rectangle is null)
+            {
+                return;
+            }
+
+            _rectangle.Fill = HdrViewPresenter.IsCoveringImages ? Brushes.Transparent : _imageBrush;
+        }
+
+        /// <summary>
+        /// WPFに描く絵を、描く前に用意しておく。子ウィンドウを隠す前に呼ばれる。
+        /// </summary>
+        /// <remarks>
+        /// 広色域の画像のWPF用の絵（ColorConvertedBitmap）は、WPFが描くときにsRGBへ変換するので、そのままだと出るまでに時間がかかる。
+        /// 作業用のスレッドで変換を済ませた絵（CachedBitmap）に差し替える。ふつうの画像では何もしない。
+        /// </remarks>
+        internal Task PrepareWpfImageAsync()
+        {
+            if (_prepareTask is not null)
+            {
+                return _prepareTask;
+            }
+
+            if (_bitmap is not ColorConvertedBitmap source)
+            {
+                _prepareTask = Task.CompletedTask;
+                return _prepareTask;
+            }
+
+            _prepareTask = PrepareCoreAsync(source);
+            return _prepareTask;
+
+            async Task PrepareCoreAsync(BitmapSource source)
+            {
+                var cached = await Task.Run(() =>
+                {
+                    var bitmap = new CachedBitmap(source, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+                    bitmap.Freeze();
+                    return bitmap;
+                });
+
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _imageBrush = BrushImageContentTools.CreateImageBrush(cached, _viewbox, Stretch.Uniform);
+                UpdateFill();
+            }
+        }
+
+        private void SubscribeCovering()
+        {
+            if (!_isCoveringSubscribed)
+            {
+                _isCoveringSubscribed = true;
+                HdrViewPresenter.CoveringChanged += HdrViewPresenter_CoveringChanged;
+            }
+
+            UpdateFill();
+        }
+
+        private void UnsubscribeCovering()
+        {
+            if (_isCoveringSubscribed)
+            {
+                _isCoveringSubscribed = false;
+                HdrViewPresenter.CoveringChanged -= HdrViewPresenter_CoveringChanged;
+            }
+        }
+
+        private void HdrViewPresenter_CoveringChanged(object? sender, EventArgs e)
+        {
+            UpdateFill();
         }
 
         /// <summary>
@@ -201,6 +290,7 @@ namespace NeeView
                 if (disposing)
                 {
                     UnwatchAncestorTransforms();
+                    UnsubscribeCovering();
                     RequestRender("item-disposed");
                 }
             }

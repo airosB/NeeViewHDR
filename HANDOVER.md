@@ -5,6 +5,7 @@
 以下をそのまま次のエージェントに渡す。
 
 1. 最初に読む
+   - この HANDOVER の「作業中（2026-12-14）: 広色域とゲインマップの読み方の修正」の節（下の 4. より先に依頼者の指示で行った作業）。
    - この HANDOVER の「作業中（2026-12-12）」の節の全体（経緯、実装、実機確認、タイトルの変更への対策、テクスチャの先読み、未対応）。
    - 背景として、「調査中（2026-12-07）」の節の「画面に送られた絵の記録」と「3 回目の実機確認」。黒が出た仕組みの調べ方と結論が書いてある。
    - それより下の節（2026-12-07 以前）は旧方式の経緯。旧方式に手を入れるとき以外は読まなくてよい。
@@ -47,6 +48,77 @@
    - `HDRTEX: upload source=prefetch|demand ...`、`evict reason=...`。
    - `HDRWIN: settext handled`。ページ送りのあいだに `visible-removed` が出たら、タイトルの対策が効いていない。
    - `tools/HdrDiag/Extract-HdrTimeline.ps1` で上のタグの行を抜き出せる。
+
+## 作業中（2026-12-14）: 広色域とゲインマップの読み方の修正（新方式のみ、実機未確認）
+
+### 経緯
+- 依頼者の指摘: HDR 表示で、明るさだけ HDR で色域は SDR のまま（HDR 非対応のビュアーの絵にゲインを足しただけのよう）、全体に白浮きする。正は Camera Raw の現像画面で、Chrome は同等に見える。制作は P3、ときどき BT.2020。依頼者の決定で、次の作業の優先順位（上の 4.）より先に行った。
+- 試料: リポジトリ直下の `test_p3.jpg`（Camera Raw の書き出し）。ベースは ICC v4 の `Display P3`（トーンカーブは sRGB と同じ形の `para`）。ゲインマップは RGB の 3 チャンネルで元画像と同じ 4065x3061。`hdrgm:GainMapMin` / `GainMapMax` / `Gamma` はチャンネルごとの `rdf:Seq`（要素の形）、`OffsetSDR` / `OffsetHDR`（1/64）と `HDRCapacityMin` / `Max`（0 / 2.3）は属性の形。ISO 21496-1 のメタデータも入っている（読んでいない）。
+
+### 見つかった原因
+- ベース画像を `BitmapCreateOptions.None` でデコードしていて、WPF が埋め込みのプロファイルで sRGB に変換していた（と考えられる。WPF の動きとしての理解で、手元では確かめていない）。sRGB の外の色はそこで切り落とされ、ゲインもその値に掛けていた。
+- XMP を属性の形でしか読んでおらず、`test_p3.jpg` では `GainMapMin` が 0（本来 -1.07）、`GainMapMax` が 1.0（本来 2.6〜2.7）、`Gamma` が 1（本来 0.67〜0.71）になっていた。暗くするはずの場所が沈まず、明るい側も伸びないので、コントラストが縮んで白浮きに見える。
+- ゲインマップを `Gray8` にしていて、チャンネルごとのゲインが失われていた。
+- `Gamma` の戻し方が逆（`pow(g, gamma)`。仕様と libultrahdr は `pow(g, 1/gamma)`）。
+- 表示の余裕（`HDRCapacityMin` / `Max`）を見ずに、ゲインを常に最後まで掛けていた。
+
+### 変更
+- `UltraHdrImageProcessor`: hdrgm の値を属性、要素、`rdf:Seq` の 3 通りで読み、チャンネルごとに持つ（`UltraHdrGpuPayload.GainMapMinRgb` など）。`HDRCapacityMin` / `Max` を読む。`OffsetSDR` / `OffsetHDR` の既定値を 1/64 にした。RGB のゲインマップは `Bgr32` のまま持つ。旧方式向けの double の値は赤のチャンネルの値。CPU の合成（旧方式）の `Gamma` の向きも直した。ログ: `HDR: UltraHdr metadata min=[...] max=[...] gamma=[...] ... capacity=...`。
+- `HdrSourceColorProfile`（`NeeView/Bitmap/HdrSourceColorProfile.cs`、新規）: ICC の `rXYZ` / `gXYZ` / `bXYZ` と `rTRC` / `gTRC` / `bTRC`（`curv`、`para`）を読み、BT.2020 と BT.709 への行列（D50 から D65 へは Bradford。白が白に移るよう行ごとに合わせる）と、4096 段のトーンカーブの表を作る。P3 専用の近似は使っていない。行列の無い LUT だけのプロファイル、RGB 以外は対象外（今までどおり WPF の sRGB 変換）。sRGB とほぼ同じプロファイルも対象外。`test_p3.jpg` で、P3 から BT.2020 の行列が既知の値と一致することを確かめた（`artifacts/colorcheck` の確認用プログラム）。
+- `BitmapPictureSource.TryCreateWideGamutBitmap`: HDR 表示が有効で、sRGB でない行列のプロファイルが付いた画像（WebP 以外）は、プロファイルで変換せずに 1 回だけデコードする（`DefaultBitmapDecoder.CreateWithoutColorConversion`。MagicScaler は通らない）。WPF に描く絵は、それを sRGB に変換する `ColorConvertedBitmap`（WPF が描くときまで変換しない）。画像エフェクトが有効なら `CachedBitmap` で先に変換する。変換していない画素とプロファイルは、WPF に描く絵に `ConditionalWeakTable` で結びつける（`HdrSourceColorProfile.Register` / `TryGet`）。ログ: `HDR: Wide gamut source ...`、`HDR: Wide gamut profile not used ... reason=...`。
+- `HdrViewPresenter`:
+  - テクスチャは変換していない画素から作り、トーンカーブの表（`R32G32B32A32_Float`、4096x1）も送る。16 ビットの画像は `R16G16B16A16_UNorm` で送る。RGB のゲインマップは BGRA で送る。ログ: `HDRTEX: upload ... gain=0|1|3`。
+  - シェーダー: プロファイルのトーンカーブで線形に戻し、ベースの色空間のままゲインを掛け（チャンネルごと、`pow(g, 1/gamma)`、表示の余裕に合わせた重み）、行列で出力の色空間（HDR10 は BT.2020、scRGB と SDR は BT.709。scRGB は負の値で広い色を残す）に変える。プロファイルのある画像の透過は、出力の線形の値で背景と合成する。
+  - ゲインの重み: 表示の余裕 = log2(モニターの最大の明るさ / SDR の白)。最大の明るさは `OutputDescription1.MaxLuminance`。重み = (余裕 - `HDRCapacityMin`) / (`HDRCapacityMax` - `HDRCapacityMin`) を 0〜1 に収めたもの。SDR の出力では 0。ログ: `HDRVIEW: output colorspace= ... maxNits= ...`、`swapchain created ... peak= headroom=`。
+  - 子ウィンドウが画像を描いているあいだ（`IsCoveringImages`）、ページ側（`HdrViewImageContentControl`）は WPF に画像を描かない（`Rectangle.Fill` を透明にする）。依頼者の希望で、HDR 表示中は SDR の絵を先に出さず、変換も必要になるまでしない。子ウィンドウを表示してから 20ms 後に消し、隠すときは先に WPF の画像を戻して 20ms 後に子ウィンドウを隠す（`CoveringDelayMs`）。ログ: `HDRVIEW: covering on|off`。
+- 旧方式（`HdrSwapChainHost`）のシェーダーは触っていない（チャンネルごとの値、`Gamma` の向き、広色域はどれも未対応のまま）。
+
+### 心配な点、未確認
+- 子ウィンドウが合成されない瞬間がまたあると、以前の「SDR の画像が透ける」ではなく、ページの背景の色が見える。
+- 画像エフェクトの切り替えや、画像以外のページへの切り替えで、20ms の待ちが足りないと一瞬背景が見えるかもしれない。
+- `ColorConvertedBitmap` の変換が WPF のデコード時の変換と同じ見た目になるかは未確認。
+- 表示の余裕を超える明るさは、モニター側で頭打ちになる（なめらかに丸める処理は入れていない）。
+- ICC の `cicp` タグ（PNG の cICP など）、ISO 21496-1 のメタデータ、`BaseRenditionIsHDR=True` は未対応（最後のものはログだけ出す）。
+### 1 回目の実機確認（2026-12-14）
+- 依頼者の評価: 見た目の違和感は消えた。
+- ログ: `雑司が谷宣教師館` の画像はすべて `Display P3` として読め、ゲインマップは 3 チャンネル（`gain=3` が 219 回）。`maxNits=1030.0`、`headroom=2.343`。300ms 以上あけたページ送りは、ページ移動から Present まで中央値 3.9ms（前と同じ）。キーの連打では 30〜50ms 待つ。3 チャンネルのゲインマップでテクスチャの作成が約 22ms から約 36ms、1 枚 95MB に増えた。
+- HDR 表示をオフにした瞬間に、画像の領域が 1 回だけ黒くなった（`HDROUT` で `[4,4,4,4,4]`、2 回とも）。WPF 用の絵を描くときに sRGB へ変換していて、20ms 待っても間に合わなかったと考えられる。下の変更で対応。
+- Pixel 9 Pro XL の無編集の Ultra HDR（`19.jpg`、`test_p3_original_pixel.jpg`）は、ベースが本物の sRGB（`sRGB IEC61966-2.1`）で、ゲインマップは 1 チャンネル、4 分の 1 の大きさ。`Gamma` は省略、オフセットは 0。ほかに `Depth` と `Confidence` のマップと、中身が公開されていない `GCamera:HdrPlusMakernote` がある。ISO 21496-1 は無い。広い色の情報はもともと入っていない。`test_p3.jpg` の P3 と 3 チャンネルのゲインマップは Camera Raw が作ったもの。
+- `test_p3.jpg` の XMP の目次（`Item:Length=98450`）は、元の Pixel のファイルのゲインマップの長さのまま（Camera Raw が引き継いでいる）。今までは長さが合わないので最後の JPEG を使い、たまたま正しかった。
+
+### 1 回目の確認を受けた変更（2026-12-14、実機未確認）
+- 子ウィンドウを隠すとき（`SetHidden`）は、表示中のページの WPF 用の絵を作業用のスレッドで先に作り（`HdrViewImageContentControl.PrepareWpfImageAsync`。`ColorConvertedBitmap` を `CachedBitmap` にする）、できてから WPF の画像を戻し、60ms（`HideDelayMs`）後に子ウィンドウを隠す。待っているあいだは子ウィンドウが前の絵を出したまま。ログ: `HDRVIEW: hide wpf-ready items= prepare=`、`window hidden reason= elapsed=`。
+- ゲインマップの JPEG は、2 つ目以降で自分の XMP に `hdrgm:GainMapMax` を持つものを選ぶ。無ければ目次の長さ、それも無ければ最後の JPEG。hdrgm の値はゲインマップの JPEG の XMP から読む（無いときだけファイル全体）。ログ: `HDR: UltraHdr gain-map jpeg foundBy=xmp|directory-length|last ... metadata=gain-map|file`。
+- SDR の白の明るさ（上の 4. の 4 番目）: HDR 表示中は、メインウィンドウのいるモニターの Windows の「SDR コンテンツの明るさ」（`DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL`。1000 が 80nits）を `PaperWhiteNits` にする。読めなければ 203nits。SDR の画像、ゲインマップのベース、背景の白のすべてに使う（依頼者は計画を任せると言っていた。Chrome も同じ考え方のはずだが未確認）。モニターは `GetMonitorInfo` の名前と、表示経路のソースの GDI 名で突き合わせる。UI スレッド以外からはメインウィンドウに触れないので、UI スレッドで読めたハンドルを覚えておく。ログ: プロファイルの `detail` の `sdrWhite=(\\.\DISPLAYn level= nits=)`、`HDRVIEW: swapchain created ... paperWhite=`。
+- 心配な点: Windows の設定を起動中に変えても、スワップチェーンを作り直すまで（HDR 表示のオフとオンなど）反映されない。
+
+### 2 回目の実機確認（2026-12-14）
+- 依頼者の評価: どれも良好。SDR の明るさは Windows の設定どおりで、設定を変えたあと HDR 表示のオフとオンで追従した。`test_p3.jpg` は Camera Raw と同等（前回はハイライトが NeeView のほうがやや強かったが、今回は同じ）。
+- ログ: 依頼者の「SDR コンテンツの明るさ」は普段 128nits（`level=1600`）。
+- HDR 表示のオフで黒が出るのは、高速で画像を切り替えた直後だけ（依頼者は直さなくてもよいと言っている）。ログでは、オフにしたとき `hide wpf-ready items=0` で、表示中の `HdrViewImageContentControl` が 0 個（HDR 表示のオフでページの中身が作り直される）。ふだんは 60ms のうちに WPF の新しい中身が出るが、切り替えの直後はデコードが混んでいて間に合わず、背景（`[5,5,5,5,5]`）が 100〜130ms 見えたと考えられる。直すなら、`inactive` のときは WPF 側のページが読み込み済みになるまで（上限つきで）子ウィンドウを隠さずに待つ。
+- ゲインマップの探し方が、`雑司が谷宣教師館\SDR\` の画像（Camera Raw で SDR として書き出したもの）で `foundBy=last` になっていた。元の Pixel のファイルの `hdrgm:Version` と目次だけが残っていて、ゲインマップは無い。最後の JPEG（14〜37KB。縮小版のプレビューと思われる）をゲインマップとして使い、既定値（`GainMapMax=1`、最大 2 倍）で SDR の画像の明るいところを持ち上げていた。今回の変更の前からあった動き。下の変更で対応。
+
+### 2 回目の確認を受けた変更（2026-12-14、実機未確認）
+- ゲインマップは「自分の XMP に `hdrgm:GainMapMax` を持つ JPEG」か「目次の長さと同じ長さの JPEG（主画像を除く）」だけにした。どちらも無ければゲインマップは無いものとして SDR で表示する。ログ: `HDR: UltraHdr gain-map jpeg not found (treated as SDR)`。
+
+- 上の「高速で切り替えた直後」の見立ての補足: ログを見直すと、デコードし直しは HDR 表示をオフにした直後に始まっていて、順番待ちはしていなかった。時間を食っているのはデコードし直しそのもの（100ms 以上）。高速で切り替えた直後に起きやすいのは、先読みのデコードと CPU を取り合うためと推測（未確認）。依頼者から「切り替えられた過去の画像の読み込みをキャンセルする」案が出たが、黒が短くなる程度で消えはしない見込みと伝え、下の方法にした。
+
+### 3 回目の変更（2026-12-14、実機未確認、依頼者の了承済み）
+- 子ウィンドウを隠すとき（`HideAfterWpfImageReadyAsync`）、まず表示中のページの読み込みが終わるまで待つ（`CollectScene` の `pending` が 0 になるまで。10ms ごと、上限 1000ms の `HideWaitLimitMs`）。そのあと WPF 用の絵を用意し、WPF の画像を戻して 60ms 後に隠す。待っているあいだは子ウィンドウの HDR の絵が出たまま。ログ: `HDRVIEW: hide wpf-ready items= load= prepare=`、`hide wait limit pending=[...]`。
+- ゲインマップを元の大きさのままデコードする（`DecodeGainMap` で元の画像の大きさに広げるのをやめた）。Pixel の写真（ゲインマップが 4 分の 1）で、CPU と GPU のそれぞれで 1 枚あたり約 12MB 減る。GPU は画像の中の位置で読むので大きさに依らない。旧方式のシェーダーも同じ。CPU の合成（`CreateScRgbBitmap`）は大きさが違えば広げる。縦横比が元の画像と違うときはログを出す（`HDR: UltraHdr gain-map aspect differs ...`。EXIF の回転がゲインマップにそろっていない可能性。以前から未対応）。
+
+### 4 回目の実機確認と、末尾のページの削除で落ちる不具合（2026-12-15）
+- 依頼者の評価: HDR 表示のオフでの黒は出なくなった。ゲインマップの大きさの変更も見た目の問題なし。ログでは、オフにしたとき 7 回とも読み込みを待ってから入れ替え（`load=` の中央値 200ms、上限に届いた回は 0）、オフの直後の暗い絵は 0 回。Pixel の写真のゲインマップは `1004x756` などのまま読めていて、テクスチャは 1 枚 60MB から 48MB、作成は 14〜20ms。
+- 依頼者が見つけた不具合: HDR 表示がオンのとき、フォルダーの最後の画像を表示したまま NeeView で削除すると、落ちることがある（HDR 表示がオフなら落ちない。落ちたときはファイルは消えていない）。削除に成功したときも一瞬黒が出ることがある。
+- 原因（イベントビューアーの .NET Runtime の記録から）: Debug ビルドの `Debug.Assert(node?.Value.Content is PageFrameContent)`（`SelectedContainer.Set`）が `FailFast` で止めていた（そのため `ErrorLog` は書かれない）。HDR 表示では `KeepOnlyContainerVisible` が選択中以外のコンテナを `IsHitTestVisible = false` にしている。末尾のページを削除すると、`MoveToCore` の `FillContainersWhenAligned` から `RemoveOutRangeContainers` が選択中（削除したページ）のコンテナを消し、`SelectedContainer.SetAuto` から `PageFrameBox.SelectTargetNode` が呼ばれる。`GetViewContainer` は操作できるページのコンテナしか候補にしないので見つからず、`CollectNode().First()` に落ち、それがページでないコンテナ（`DummyPageFrameContent`）のときに止まる。先頭がたまたまページのコンテナなら落ちない。
+- 一瞬の黒: 削除したページの表示を先に止める（`DisposeViewContent`）ので、表示中のページはあるのに描ける画像が無い状態で、子ウィンドウが背景だけの絵を出していた（`HDRVIEW: present ... items=[]`）。
+
+### 4 回目の確認を受けた変更（2026-12-15、実機未確認）
+- `PageFrameBox.SelectTargetNode`: `GetViewContainer` で見つからなければ、操作できない状態でもページのコンテナ（`CollectNode<PageFrameContent>().FirstOrDefault()`）を選ぶ。このあと `MoveToCore` が移動先を選び直すので、仮の選択でよい。
+- `HdrViewPresenter.Evaluate`: 表示中の画像のページはあるのに描ける画像が 1 つも無いときは Present せず、前の絵を出したままにする。ログ: `HDRVIEW: hold ... pending=[no-geometry:...]`。
+
+### 残り
+- 3 チャンネルのゲインマップは 1 画素 4 バイト（BGRA）で持っている。GPU に 8 ビット 3 チャンネルの形式が無いので、そのままにしている。
 
 ## 作業中（2026-12-12）: 表示エリア全体を覆う 1 つの子ウィンドウへの置き換え（一部実機確認済み）
 

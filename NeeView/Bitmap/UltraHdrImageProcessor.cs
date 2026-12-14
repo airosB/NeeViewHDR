@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Numerics;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -18,9 +19,47 @@ namespace NeeView
     /// </summary>
     internal static class UltraHdrImageProcessor
     {
-        internal sealed record UltraHdrGpuPayload(double GainMapMin, double GainMapMax, double Gamma, double OffsetSdr, double OffsetHdr, BitmapSource GainMapBitmap);
+        /// <summary>
+        /// GPUでゲインマップを合成するための値。
+        /// </summary>
+        /// <remarks>
+        /// 先頭の5つのdoubleは旧方式（HdrSwapChainHost）向けで、赤のチャンネルの値になる。
+        /// 新方式（HdrViewPresenter）は、チャンネルごとの値（...Rgb）とHDRCapacityMin / Maxを使う。
+        /// </remarks>
+        internal sealed record UltraHdrGpuPayload(double GainMapMin, double GainMapMax, double Gamma, double OffsetSdr, double OffsetHdr, BitmapSource GainMapBitmap)
+        {
+            public Vector3 GainMapMinRgb { get; init; } = new((float)GainMapMin);
+            public Vector3 GainMapMaxRgb { get; init; } = new((float)GainMapMax);
+            public Vector3 GammaRgb { get; init; } = new((float)Gamma);
+            public Vector3 OffsetSdrRgb { get; init; } = new((float)OffsetSdr);
+            public Vector3 OffsetHdrRgb { get; init; } = new((float)OffsetHdr);
 
-        private readonly record struct UltraHdrMetadata(double GainMapMin, double GainMapMax, double Gamma, double OffsetSdr, double OffsetHdr, int GainMapLength);
+            /// <summary>
+            /// ゲインマップをまったく掛けない表示の余裕（log2）。これ以下の表示ではゲインマップを掛けない。
+            /// </summary>
+            public double HdrCapacityMin { get; init; }
+
+            /// <summary>
+            /// ゲインマップを最後まで掛ける表示の余裕（log2）。
+            /// </summary>
+            public double HdrCapacityMax { get; init; } = GainMapMax;
+
+            /// <summary>
+            /// ゲインマップがRGBの3チャンネルを持つときtrue。1チャンネルならGainMapBitmapはGray8になる。
+            /// </summary>
+            public bool IsMultiChannel => GainMapBitmap.Format != PixelFormats.Gray8;
+        }
+
+        /// <summary>
+        /// XMPのhdrgmの値。GainMapMin、GainMapMax、HDRCapacityMin、HDRCapacityMaxはlog2の値になる。
+        /// </summary>
+        private readonly record struct UltraHdrMetadata(Vector3 GainMapMin, Vector3 GainMapMax, Vector3 Gamma, Vector3 OffsetSdr, Vector3 OffsetHdr, double HdrCapacityMin, double HdrCapacityMax, int GainMapLength);
+
+        // OffsetSDRとOffsetHDRを省略したときの値（Ultra HDRの仕様）。
+        private const float DefaultGainMapOffset = 1.0f / 64.0f;
+
+        // ゲインマップのJPEGのXMPを探す範囲。XMPはJPEGの先頭近くにある。
+        private const int GainMapHeaderScanBytes = 64 * 1024;
         private sealed record CachedUltraHdr(UltraHdrMetadata Metadata, BitmapSource GainMapBitmap, long SizeBytes);
 
         private static readonly ConcurrentDictionary<string, CachedUltraHdr> _cache = new(StringComparer.Ordinal);
@@ -89,12 +128,7 @@ namespace NeeView
                     return null;
                 }
 
-                if (!TryParseUltraHdrMetadata(sourceBytes, out var metadata))
-                {
-                    return null;
-                }
-
-                if (!TryExtractGainMapJpeg(sourceBytes, metadata.GainMapLength, out var gainMapBytes))
+                if (!TryReadUltraHdr(sourceBytes, out var metadata, out var gainMapBytes))
                 {
                     return null;
                 }
@@ -143,13 +177,7 @@ namespace NeeView
                 if (!string.IsNullOrEmpty(imageCacheKey) && _cache.TryGetValue(imageCacheKey, out var cached))
                 {
                     Trace.WriteLine($"HDR: UltraHdr GPU payload cache hit key={imageCacheKey}, elapsed={watch.ElapsedMilliseconds}ms");
-                    return new UltraHdrGpuPayload(
-                        cached.Metadata.GainMapMin,
-                        cached.Metadata.GainMapMax,
-                        cached.Metadata.Gamma,
-                        cached.Metadata.OffsetSdr,
-                        cached.Metadata.OffsetHdr,
-                        cached.GainMapBitmap);
+                    return CreatePayload(cached.Metadata, cached.GainMapBitmap);
                 }
 
                 var sourceBytes = ReadAllBytes(sourceStream);
@@ -159,15 +187,9 @@ namespace NeeView
                     return null;
                 }
 
-                if (!TryParseUltraHdrMetadata(sourceBytes, out var metadata))
+                if (!TryReadUltraHdr(sourceBytes, out var metadata, out var gainMapBytes))
                 {
-                    Trace.WriteLine($"HDR: UltraHdr GPU payload skipped: metadata not found key={imageCacheKey}");
-                    return null;
-                }
-
-                if (!TryExtractGainMapJpeg(sourceBytes, metadata.GainMapLength, out var gainMapBytes))
-                {
-                    Trace.WriteLine($"HDR: UltraHdr GPU payload skipped: gain-map jpeg not found key={imageCacheKey}");
+                    Trace.WriteLine($"HDR: UltraHdr GPU payload skipped: metadata or gain-map jpeg not found key={imageCacheKey}");
                     return null;
                 }
 
@@ -183,15 +205,29 @@ namespace NeeView
                     SetGainMapCache(imageCacheKey, metadata, gainMap);
                 }
 
-                Trace.WriteLine($"HDR: UltraHdr GPU payload created key={imageCacheKey}, elapsed={watch.ElapsedMilliseconds}ms");
-                return new UltraHdrGpuPayload(
-                    metadata.GainMapMin,
-                    metadata.GainMapMax,
-                    metadata.Gamma,
-                    metadata.OffsetSdr,
-                    metadata.OffsetHdr,
-                    gainMap);
+                Trace.WriteLine($"HDR: UltraHdr GPU payload created key={imageCacheKey}, gainMap={gainMap.PixelWidth}x{gainMap.PixelHeight} {gainMap.Format}, elapsed={watch.ElapsedMilliseconds}ms");
+                return CreatePayload(metadata, gainMap);
             }
+        }
+
+        private static UltraHdrGpuPayload CreatePayload(UltraHdrMetadata metadata, BitmapSource gainMap)
+        {
+            return new UltraHdrGpuPayload(
+                metadata.GainMapMin.X,
+                metadata.GainMapMax.X,
+                metadata.Gamma.X,
+                metadata.OffsetSdr.X,
+                metadata.OffsetHdr.X,
+                gainMap)
+            {
+                GainMapMinRgb = metadata.GainMapMin,
+                GainMapMaxRgb = metadata.GainMapMax,
+                GammaRgb = metadata.Gamma,
+                OffsetSdrRgb = metadata.OffsetSdr,
+                OffsetHdrRgb = metadata.OffsetHdr,
+                HdrCapacityMin = metadata.HdrCapacityMin,
+                HdrCapacityMax = metadata.HdrCapacityMax,
+            };
         }
 
         internal static void ClearCaches()
@@ -419,9 +455,17 @@ namespace NeeView
             }
         }
 
-        private static bool TryParseUltraHdrMetadata(byte[] sourceBytes, out UltraHdrMetadata metadata)
+        /// <summary>
+        /// Ultra HDRのゲインマップのJPEGと、その値を読む。
+        /// </summary>
+        /// <remarks>
+        /// 値は、ゲインマップのJPEGが自分で持っているXMPから読む。ファイル全体から探すと、ほかの画像のXMPを拾うおそれがある。
+        /// ゲインマップのJPEGにhdrgmの値が無いときだけ、ファイル全体から探す。
+        /// </remarks>
+        private static bool TryReadUltraHdr(byte[] sourceBytes, out UltraHdrMetadata metadata, out byte[] gainMapBytes)
         {
             metadata = default;
+            gainMapBytes = Array.Empty<byte>();
 
             var text = Encoding.UTF8.GetString(sourceBytes);
             if (text.IndexOf("hdr-gain-map", StringComparison.OrdinalIgnoreCase) < 0)
@@ -429,40 +473,108 @@ namespace NeeView
                 return false;
             }
 
-            var gainMapMaxFound = TryReadDoubleAttribute(text, "hdrgm:GainMapMax", out var gainMapMax);
+            var directoryLength = TryReadGainMapLength(text, out var len) ? len : 0;
+            if (!TryExtractGainMapJpeg(sourceBytes, directoryLength, out gainMapBytes, out var foundBy))
+            {
+                Trace.WriteLine($"HDR: UltraHdr gain-map jpeg not found (treated as SDR). directoryLength={directoryLength}");
+                return false;
+            }
+
+            var gainMapText = Encoding.UTF8.GetString(gainMapBytes, 0, Math.Min(gainMapBytes.Length, GainMapHeaderScanBytes));
+            var hasOwnMetadata = gainMapText.Contains("hdrgm:GainMapMax", StringComparison.OrdinalIgnoreCase);
+            Trace.WriteLine($"HDR: UltraHdr gain-map jpeg foundBy={foundBy} bytes={gainMapBytes.Length} directoryLength={directoryLength} metadata={(hasOwnMetadata ? "gain-map" : "file")}");
+            metadata = ParseUltraHdrMetadata(hasOwnMetadata ? gainMapText : text, directoryLength);
+            return true;
+        }
+
+        private static UltraHdrMetadata ParseUltraHdrMetadata(string text, int gainMapLength)
+        {
+            var gainMapMaxFound = TryReadChannelValues(text, "hdrgm:GainMapMax", out var gainMapMax);
             if (!gainMapMaxFound)
             {
                 // Some gain-map files omit optional hdrgm tuning values.
                 // Keep HDR path alive with conservative defaults rather than falling back to SDR.
-                gainMapMax = 1.0;
+                gainMapMax = new Vector3(1.0f);
             }
 
-            var gainMapMin = TryReadDoubleAttribute(text, "hdrgm:GainMapMin", out var min) ? min : 0.0;
-            var gamma = TryReadDoubleAttribute(text, "hdrgm:Gamma", out var g) ? g : 1.0;
-            var offsetSdr = TryReadDoubleAttribute(text, "hdrgm:OffsetSDR", out var os) ? os : 0.0;
-            var offsetHdr = TryReadDoubleAttribute(text, "hdrgm:OffsetHDR", out var oh) ? oh : 0.0;
-            var gainMapLength = TryReadGainMapLength(text, out var len) ? len : 0;
-
-            if (!gainMapMaxFound)
+            var gainMapMin = TryReadChannelValues(text, "hdrgm:GainMapMin", out var min) ? min : Vector3.Zero;
+            var gamma = TryReadChannelValues(text, "hdrgm:Gamma", out var g) ? Vector3.Max(g, new Vector3(0.0001f)) : Vector3.One;
+            var offsetSdr = TryReadChannelValues(text, "hdrgm:OffsetSDR", out var os) ? os : new Vector3(DefaultGainMapOffset);
+            var offsetHdr = TryReadChannelValues(text, "hdrgm:OffsetHDR", out var oh) ? oh : new Vector3(DefaultGainMapOffset);
+            var maxBoost = MathF.Max(gainMapMax.X, MathF.Max(gainMapMax.Y, gainMapMax.Z));
+            var capacityMin = TryReadChannelValues(text, "hdrgm:HDRCapacityMin", out var cmin) ? cmin.X : 0.0;
+            var capacityMax = TryReadChannelValues(text, "hdrgm:HDRCapacityMax", out var cmax) ? cmax.X : maxBoost;
+            if (Regex.IsMatch(text, "hdrgm:BaseRenditionIsHDR\\s*=\\s*\"True\"", RegexOptions.IgnoreCase))
             {
-                Trace.WriteLine($"HDR: UltraHdr metadata fallback defaults applied. len={gainMapLength}, min={gainMapMin}, max={gainMapMax}, gamma={gamma}");
+                // ベース画像がHDRの側になっている形式。いまはSDRの側として扱うので、明るさがずれる。
+                Trace.WriteLine("HDR: UltraHdr BaseRenditionIsHDR=True is not supported. The base image is treated as SDR.");
             }
 
-            metadata = new UltraHdrMetadata(gainMapMin, gainMapMax, gamma, offsetSdr, offsetHdr, gainMapLength);
-            return true;
+            Trace.WriteLine($"HDR: UltraHdr metadata min={Format(gainMapMin)} max={Format(gainMapMax)} gamma={Format(gamma)} offsetSdr={Format(offsetSdr)} offsetHdr={Format(offsetHdr)} capacity={capacityMin:0.####}..{capacityMax:0.####} len={gainMapLength}" + (gainMapMaxFound ? "" : " (GainMapMax not found, default applied)"));
+
+            return new UltraHdrMetadata(gainMapMin, gainMapMax, gamma, offsetSdr, offsetHdr, capacityMin, capacityMax, gainMapLength);
+
+            static string Format(Vector3 v) => FormattableString.Invariant($"[{v.X:0.####},{v.Y:0.####},{v.Z:0.####}]");
         }
 
-        private static bool TryReadDoubleAttribute(string text, string attributeName, out double value)
+        /// <summary>
+        /// hdrgmの値を読む。次の3つの書き方に対応する。
+        /// 属性（hdrgm:GainMapMax="2.3"）、要素（&lt;hdrgm:GainMapMax&gt;2.3&lt;/hdrgm:GainMapMax&gt;）、
+        /// チャンネルごとの並び（&lt;hdrgm:GainMapMax&gt;&lt;rdf:Seq&gt;&lt;rdf:li&gt;...）。
+        /// 値が1つなら、3チャンネルとも同じ値にする。
+        /// </summary>
+        private static bool TryReadChannelValues(string text, string name, out Vector3 values)
         {
-            var pattern = attributeName + "\\s*=\\s*\"(?<value>[-+0-9.Ee]+)\"";
-            var match = Regex.Match(text, pattern, RegexOptions.IgnoreCase);
-            if (!match.Success)
+            values = default;
+            var escaped = Regex.Escape(name);
+
+            var attribute = Regex.Match(text, escaped + "\\s*=\\s*\"(?<value>[^\"]*)\"", RegexOptions.IgnoreCase);
+            if (attribute.Success)
             {
-                value = default;
+                return TryCreateChannelValues(new[] { attribute.Groups["value"].Value }, out values);
+            }
+
+            var element = Regex.Match(text, "<" + escaped + "\\s*>(?<body>.*?)</" + escaped + "\\s*>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+            if (!element.Success)
+            {
                 return false;
             }
 
-            return double.TryParse(match.Groups["value"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+            var body = element.Groups["body"].Value;
+            var items = Regex.Matches(body, "<rdf:li[^>]*>(?<value>[^<]*)</rdf:li\\s*>", RegexOptions.IgnoreCase);
+            if (items.Count == 0)
+            {
+                return TryCreateChannelValues(new[] { body }, out values);
+            }
+
+            var texts = new string[items.Count];
+            for (int i = 0; i < items.Count; i++)
+            {
+                texts[i] = items[i].Groups["value"].Value;
+            }
+
+            return TryCreateChannelValues(texts, out values);
+        }
+
+        private static bool TryCreateChannelValues(string[] texts, out Vector3 values)
+        {
+            values = default;
+            if (texts.Length != 1 && texts.Length != 3)
+            {
+                return false;
+            }
+
+            var parsed = new float[texts.Length];
+            for (int i = 0; i < texts.Length; i++)
+            {
+                if (!float.TryParse(texts[i].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out parsed[i]))
+                {
+                    return false;
+                }
+            }
+
+            values = texts.Length == 1 ? new Vector3(parsed[0]) : new Vector3(parsed[0], parsed[1], parsed[2]);
+            return true;
         }
 
         private static bool TryReadGainMapLength(string text, out int gainMapLength)
@@ -485,9 +597,22 @@ namespace NeeView
             return int.TryParse(lenMatch.Groups["len"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out gainMapLength);
         }
 
-        private static bool TryExtractGainMapJpeg(byte[] sourceBytes, int gainMapLength, out byte[] gainMapBytes)
+        /// <summary>
+        /// ファイルの中のゲインマップのJPEGを取り出す。
+        /// </summary>
+        /// <remarks>
+        /// 次の順で探す。
+        /// 1. 2つ目以降のJPEGのうち、自分のXMPにhdrgm:GainMapMaxを持つもの。主画像のXMPはhdrgm:Versionしか持たない。
+        /// 2. XMPの目次（Container:Item）のGainMapの長さと同じ長さのJPEG。
+        ///    Camera Rawの書き出しのように、元のファイルの目次を引き継いで長さが合わないことがあるので、2番目にする。
+        /// どちらにも当たらなければ、ゲインマップは無いものとする。
+        /// Camera RawでSDRとして書き出した画像には、元のファイルのhdrgm:Versionと目次だけが残り、ゲインマップが無いことがある。
+        /// そこで最後のJPEG（縮小版のプレビューなど）をゲインマップとして使うと、SDRの画像の明るいところが持ち上がってしまう。
+        /// </remarks>
+        private static bool TryExtractGainMapJpeg(byte[] sourceBytes, int gainMapLength, out byte[] gainMapBytes, out string foundBy)
         {
             gainMapBytes = Array.Empty<byte>();
+            foundBy = "none";
 
             var segments = FindJpegSegments(sourceBytes);
             if (segments.Count < 2)
@@ -498,23 +623,31 @@ namespace NeeView
             (int Start, int Length) gainMapSegment = default;
             var isFound = false;
 
-            if (gainMapLength > 0)
+            var marker = Encoding.ASCII.GetBytes("hdrgm:GainMapMax");
+            for (int i = 1; i < segments.Count && !isFound; i++)
             {
-                foreach (var segment in segments)
+                var segment = segments[i];
+                var header = sourceBytes.AsSpan(segment.Start, Math.Min(segment.Length, GainMapHeaderScanBytes));
+                if (header.IndexOf(marker) >= 0)
                 {
-                    if (segment.Length == gainMapLength)
-                    {
-                        gainMapSegment = segment;
-                        isFound = true;
-                        break;
-                    }
+                    gainMapSegment = segment;
+                    isFound = true;
+                    foundBy = "xmp";
                 }
             }
 
-            if (!isFound)
+            if (!isFound && gainMapLength > 0)
             {
-                gainMapSegment = segments[^1];
-                isFound = true;
+                for (int i = 1; i < segments.Count; i++)
+                {
+                    if (segments[i].Length == gainMapLength)
+                    {
+                        gainMapSegment = segments[i];
+                        isFound = true;
+                        foundBy = "directory-length";
+                        break;
+                    }
+                }
             }
 
             if (!isFound || gainMapSegment.Length <= 4)
@@ -556,20 +689,36 @@ namespace NeeView
         {
             try
             {
+                // ゲインマップは元の大きさのまま持つ。Pixelの写真のように元の画像の4分の1の大きさのことがある。
+                // GPUでは画像の中の位置で読むので、読むときになめらかに引き伸ばされる。CPUの合成（CreateScRgbBitmap）は大きさが違えば自分で広げる。
                 using var ms = new MemoryStream(gainMapBytes);
                 var bitmap = new BitmapImage();
                 bitmap.BeginInit();
                 bitmap.CacheOption = BitmapCacheOption.OnLoad;
                 bitmap.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
-                bitmap.DecodePixelWidth = width;
-                bitmap.DecodePixelHeight = height;
                 bitmap.StreamSource = ms;
                 bitmap.EndInit();
                 bitmap.Freeze();
 
-                var gray = new FormatConvertedBitmap(bitmap, PixelFormats.Gray8, null, 0);
-                gray.Freeze();
-                return gray;
+                // 縦横比が元の画像と違うときは、向き（EXIFの回転）がそろっていない可能性がある。
+                var sourceAspect = (double)width / Math.Max(height, 1);
+                var gainAspect = (double)bitmap.PixelWidth / Math.Max(bitmap.PixelHeight, 1);
+                if (Math.Abs(sourceAspect - gainAspect) > 0.05 * sourceAspect)
+                {
+                    Trace.WriteLine($"HDR: UltraHdr gain-map aspect differs from the image. image={width}x{height}, gainMap={bitmap.PixelWidth}x{bitmap.PixelHeight}");
+                }
+
+                // 1チャンネルのゲインマップはGray8、RGBのゲインマップはBgr32のまま持つ。
+                // RGBをGray8にすると、チャンネルごとのゲインの違いが失われる。
+                var format = bitmap.Format == PixelFormats.Gray8 ? PixelFormats.Gray8 : PixelFormats.Bgr32;
+                if (bitmap.Format == format)
+                {
+                    return bitmap;
+                }
+
+                var converted = new FormatConvertedBitmap(bitmap, format, null, 0);
+                converted.Freeze();
+                return converted;
             }
             catch
             {
@@ -619,12 +768,13 @@ namespace NeeView
 
             var dstFloats = new float[width * height * 4];
 
-            var gainMin = (float)metadata.GainMapMin;
-            var gainMax = (float)metadata.GainMapMax;
+            // 旧方式のCPUの合成。チャンネルごとの値には対応せず、赤のチャンネルの値で3チャンネルとも合成する。
+            var gainMin = metadata.GainMapMin.X;
+            var gainMax = metadata.GainMapMax.X;
             var gainRange = gainMax - gainMin;
-            var gamma = (float)Math.Max(metadata.Gamma, 0.0001);
-            var offsetSdr = (float)metadata.OffsetSdr;
-            var offsetHdr = (float)metadata.OffsetHdr;
+            var gamma = MathF.Max(metadata.Gamma.X, 0.0001f);
+            var offsetSdr = metadata.OffsetSdr.X;
+            var offsetHdr = metadata.OffsetHdr.X;
             var gainPowLut = GetOrCreateGainPowLut(gainMin, gainRange, gamma);
 
             var maxScRgb = MathF.Max(displayProfile.MaxScRgb, 1.0f);
@@ -686,7 +836,8 @@ namespace NeeView
             for (int i = 0; i < lut.Length; i++)
             {
                 var gainValue = i / 255.0f;
-                var weight = gamma == 1.0f ? gainValue : MathF.Pow(gainValue, gamma);
+                // ゲインマップの値はGammaで符号化されているので、1 / Gamma乗で戻す（Ultra HDRの仕様）。
+                var weight = gamma == 1.0f ? gainValue : MathF.Pow(gainValue, 1.0f / gamma);
                 var gainLog2 = gainMin + gainRange * weight;
                 lut[i] = MathF.Pow(2.0f, gainLog2);
             }
