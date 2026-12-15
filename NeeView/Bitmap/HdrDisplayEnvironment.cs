@@ -31,6 +31,43 @@ namespace NeeView
 
         private static IntPtr _mainWindowHandle;
 
+        // 表示エリアのあるウィンドウ。表示エリアを別ウィンドウにしているときは、そのウィンドウになる。
+        private static IntPtr _viewWindowHandle;
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr hWnd);
+
+        /// <summary>
+        /// HDRの状態とSDRの白の明るさを調べるウィンドウとして、表示エリアのあるウィンドウを設定する。
+        /// HDR表示用の子ウィンドウ（HdrViewPresenter）が、親のウィンドウが決まったときに設定する。
+        /// </summary>
+        public static void SetViewWindow(IntPtr hwnd)
+        {
+            _viewWindowHandle = hwnd;
+        }
+
+        /// <summary>
+        /// HDRの状態とSDRの白の明るさを調べるウィンドウ。
+        /// 表示エリアのあるウィンドウが分かっていればそのウィンドウ、分からなければメインウィンドウになる。
+        /// </summary>
+        private static IntPtr GetTargetWindowHandle()
+        {
+            var view = _viewWindowHandle;
+            if (view != IntPtr.Zero && IsWindow(view))
+            {
+                return view;
+            }
+
+            // メインウィンドウにはUIスレッドからしか触れないので、UIスレッドで読めたハンドルを覚えておき、ほかのスレッドではそれを使う。
+            var app = App.Current;
+            if (app is not null && app.Dispatcher.CheckAccess() && app.MainWindow is { } mainWindow)
+            {
+                _mainWindowHandle = new WindowInteropHelper(mainWindow).Handle;
+            }
+
+            return _mainWindowHandle;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         private struct Luid
         {
@@ -223,21 +260,15 @@ namespace NeeView
         }
 
         /// <summary>
-        /// メインウィンドウがいるモニターの、Windowsの「SDRコンテンツの明るさ」（SDRの白の明るさ）をnitsで読む。
+        /// 表示エリアのあるウィンドウ（GetTargetWindowHandle）がいるモニターの、
+        /// Windowsの「SDRコンテンツの明るさ」（SDRの白の明るさ）をnitsで読む。
         /// </summary>
         private static bool TryGetSdrWhiteLevelNits(out float nits, out string detail)
         {
             nits = DefaultSdrWhiteNits;
             try
             {
-                // メインウィンドウにはUIスレッドからしか触れないので、UIスレッドで読めたハンドルを覚えておき、ほかのスレッドではそれを使う。
-                var app = App.Current;
-                if (app is not null && app.Dispatcher.CheckAccess() && app.MainWindow is { } mainWindow)
-                {
-                    _mainWindowHandle = new WindowInteropHelper(mainWindow).Handle;
-                }
-
-                var hwnd = _mainWindowHandle;
+                var hwnd = GetTargetWindowHandle();
                 if (hwnd == IntPtr.Zero)
                 {
                     detail = "no-window";
@@ -451,14 +482,8 @@ namespace NeeView
 
             try
             {
-                var mainWindow = App.Current?.MainWindow;
-                if (mainWindow is null)
-                {
-                    detail = "DXGI monitor profile unavailable: main window is null";
-                    return false;
-                }
-
-                var hwnd = new WindowInteropHelper(mainWindow).Handle;
+                // 表示エリアを別ウィンドウにしているときは、そのウィンドウのモニターで調べる。
+                var hwnd = GetTargetWindowHandle();
                 if (hwnd == IntPtr.Zero)
                 {
                     detail = "DXGI monitor profile unavailable: window handle is zero";

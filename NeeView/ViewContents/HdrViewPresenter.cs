@@ -48,6 +48,10 @@ namespace NeeView
 
         private IntPtr _hwnd;
         private IntPtr _parentHwnd;
+        private HwndSource? _parentSource;
+
+        // スワップチェーンの出力の色空間を決めたときに、子ウィンドウがいたモニター。
+        private IntPtr _swapChainMonitor;
         private ID3D11Device? _device;
         private ID3D11DeviceContext? _context;
         private IDXGISwapChain1? _swapChain;
@@ -153,6 +157,7 @@ namespace NeeView
             Current = this;
 
             _scanRoot.LayoutUpdated += ScanRoot_LayoutUpdated;
+            PresentationSource.AddSourceChangedHandler(this, Presenter_SourceChanged);
             _textureCache.Uploaded += TextureCache_Uploaded;
             _subscriptions.Add(Config.Current.ImageEffect.SubscribePropertyChanged(nameof(ImageEffectConfig.IsEnabled), (s, e) => RequestRender("effect-changed")));
             _subscriptions.Add(Config.Current.Image.Standard.SubscribePropertyChanged(nameof(ImageStandardConfig.IsHdrDisplayEnabled), (s, e) => RequestRender("hdr-toggle")));
@@ -243,14 +248,18 @@ namespace NeeView
 
         protected override HandleRef BuildWindowCore(HandleRef hwndParent)
         {
+            // 子ウィンドウが親のウィンドウごと壊されると、DestroyWindowCoreを通らずにもう一度ここが呼ばれる。
+            // 表示エリアの付け替えではHwndHostが子ウィンドウを壊さずに預けるので、ふだんは起きない。
+            // 起きたときは、前の子ウィンドウのスワップチェーンと、借りていたデバイスを先に返す。
+            if (_device is not null || _swapChain is not null)
+            {
+                Write($"window rebuild old=0x{_hwnd.ToInt64():X} parent=0x{hwndParent.Handle.ToInt64():X}");
+                ReleaseGraphics();
+            }
+
             _parentHwnd = hwndParent.Handle;
             _hwnd = HdrSwapChainHost.CreatePresenterChildWindow(_parentHwnd);
-
-            // 子ウィンドウを隠したときに、その下を WPF が描くようにする。
-            if (HdrSwapChainHost.IsParentClipChildrenDisabled)
-            {
-                HdrSwapChainHost.DisableParentClipChildren(_parentHwnd);
-            }
+            PrepareParentWindow(_parentHwnd);
 
             if (HdrSwapChainHost.TryAcquireSharedDevice(out var device, out var context))
             {
@@ -261,15 +270,123 @@ namespace NeeView
             }
 
             Write($"window build hwnd=0x{_hwnd.ToInt64():X} parent=0x{_parentHwnd.ToInt64():X} device={_device is not null} pipeline={_pixelShader is not null}");
-            HdrOutputProbe.EnsureStarted(_parentHwnd);
             RequestRender("build");
             return new HandleRef(this, _hwnd);
+        }
+
+        /// <summary>
+        /// 子ウィンドウを置く親のウィンドウの準備。作ったときと、親を付け替えたときに呼ぶ。
+        /// </summary>
+        private void PrepareParentWindow(IntPtr parentHwnd)
+        {
+            // 子ウィンドウを隠したときに、その下を WPF が描くようにする。
+            if (HdrSwapChainHost.IsParentClipChildrenDisabled)
+            {
+                HdrSwapChainHost.DisableParentClipChildren(parentHwnd);
+            }
+
+            // HDRの状態とSDRの白の明るさは、この子ウィンドウのいるモニターで調べる。
+            // スワップチェーンの出力のモニター（DXGIのGetContainingOutput）も、子ウィンドウの位置で決まるため。
+            HdrDisplayEnvironment.SetViewWindow(_hwnd);
+            HdrOutputProbe.EnsureStarted(parentHwnd);
+            AttachParentHook(parentHwnd);
+        }
+
+        /// <summary>
+        /// 親のウィンドウの動きを受け取る。ウィンドウが別のモニターに移ったら、出力の色空間を決め直すため。
+        /// </summary>
+        private void AttachParentHook(IntPtr parentHwnd)
+        {
+            DetachParentHook();
+            _parentSource = HwndSource.FromHwnd(parentHwnd);
+            _parentSource?.AddHook(ParentWndProc);
+        }
+
+        private void DetachParentHook()
+        {
+            // 前の親（閉じた別ウィンドウなど）は、もう破棄されていることがある。
+            if (_parentSource is { IsDisposed: false } source)
+            {
+                source.RemoveHook(ParentWndProc);
+            }
+
+            _parentSource = null;
+        }
+
+        private IntPtr ParentWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            // ウィンドウを動かしても、WPFのレイアウトは変わらないので描き直しの要求が来ない。
+            // ここで子ウィンドウのいるモニターを確かめ、変わっていたら描き直しを求める（描く前にRecheckOutputで決め直す）。
+            if (msg == WM_WINDOWPOSCHANGED && IsMonitorChanged())
+            {
+                RequestRender("monitor-changed");
+            }
+
+            return IntPtr.Zero;
+        }
+
+        /// <summary>
+        /// 子ウィンドウのいるモニターが、スワップチェーンの色空間を決めたときと違うか。
+        /// </summary>
+        private bool IsMonitorChanged()
+        {
+            return _swapChain is not null && _hwnd != IntPtr.Zero && MonitorFromWindow(_hwnd, MonitorDefaultToNearest) != _swapChainMonitor;
+        }
+
+        private void Presenter_SourceChanged(object? sender, SourceChangedEventArgs e)
+        {
+            // HwndHost自身の処理（親の付け替え）は、基底クラスが先に登録しているので先に終わっている。
+            CheckParent("source-changed");
+        }
+
+        /// <summary>
+        /// 親のウィンドウが変わっていたら、新しい親の準備をして、絵を出し直す。
+        /// </summary>
+        /// <remarks>
+        /// 表示エリアを別ウィンドウにする（MainViewWindow）ときと、メインウィンドウに戻すとき、
+        /// HwndHostは子ウィンドウを作り直さず、SetParentで親を付け替える。BuildWindowCoreは呼ばれない。
+        /// 付け替えのあいだ（WPFの木から外れているあいだ）は、HwndHostが子ウィンドウを隠して、通知用の見えないウィンドウに預けている。
+        /// そのときは、まだ新しい親が決まっていないので何もしない。
+        /// </remarks>
+        private void CheckParent(string reason)
+        {
+            if (_disposed || _hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            if (PresentationSource.FromVisual(this) is not HwndSource source || source.Handle == IntPtr.Zero)
+            {
+                return;
+            }
+
+            var parent = GetParent(_hwnd);
+            if (parent != source.Handle || parent == _parentHwnd)
+            {
+                return;
+            }
+
+            var previous = _parentHwnd;
+            _parentHwnd = parent;
+            PrepareParentWindow(parent);
+
+            // 預けているあいだは隠れていたので、DWMは前の絵を合成していない。表示に戻ったあと数フレームはPresentし直す。
+            // 別のモニターに移っていれば、描く前に出力の色空間も決め直す（Evaluate）。
+            _lastDescription = null;
+            if (!_isHidden)
+            {
+                _forcePresentTicks = 2;
+            }
+
+            Write($"window reparent parent=0x{parent.ToInt64():X} previous=0x{previous.ToInt64():X} reason={reason} hidden={_isHidden}");
+            RequestRender("reparent");
         }
 
         protected override void DestroyWindowCore(HandleRef hwnd)
         {
             Write($"window destroy hwnd=0x{hwnd.Handle.ToInt64():X}");
             StopRendering();
+            DetachParentHook();
             ReleaseGraphics();
             HdrSwapChainHost.DestroyPresenterChildWindow(hwnd.Handle);
             _hwnd = IntPtr.Zero;
@@ -278,6 +395,7 @@ namespace NeeView
         protected override void OnWindowPositionChanged(Rect rcBoundingBox)
         {
             base.OnWindowPositionChanged(rcBoundingBox);
+            CheckParent("window-pos");
             RequestRender("window-pos");
         }
 
@@ -287,6 +405,8 @@ namespace NeeView
             {
                 _disposed = true;
                 _scanRoot.LayoutUpdated -= ScanRoot_LayoutUpdated;
+                PresentationSource.RemoveSourceChangedHandler(this, Presenter_SourceChanged);
+                DetachParentHook();
                 foreach (var subscription in _subscriptions)
                 {
                     subscription.Dispose();
@@ -312,6 +432,7 @@ namespace NeeView
             _textureCache.Clear();
             _swapChain?.Dispose();
             _swapChain = null;
+            _swapChainMonitor = IntPtr.Zero;
             _outputMode = OutputMode.None;
             _constantBuffer?.Dispose();
             _constantBuffer = null;
@@ -337,6 +458,15 @@ namespace NeeView
 
         [DllImport("user32.dll")]
         private static extern bool GetClientRect(IntPtr hWnd, out Win32Rect lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetParent(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+        private const uint MonitorDefaultToNearest = 2;
+        private const int WM_WINDOWPOSCHANGED = 0x0047;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct Win32Rect
@@ -468,6 +598,15 @@ namespace NeeView
                 return false;
             }
 
+            // 表示エリアの付け替えの途中で、WPFの木から外れているあいだは何もしない。
+            // 表示中のページが無いように見えるが、ここで子ウィンドウを隠すと、新しい親ではWPFのSDRの画像が先に出てしまう。
+            if (PresentationSource.FromVisual(this) is null)
+            {
+                return false;
+            }
+
+            CheckParent("evaluate");
+
             var items = new List<HdrViewImageContentControl>();
             var pending = new List<string>();
             string? nonPresentable = null;
@@ -556,7 +695,10 @@ namespace NeeView
 
             var background = GetBackgroundColor();
             var description = Describe(width, height, background, scene);
-            if (!_isHidden && _forcePresentTicks <= 0 && string.Equals(description, _lastDescription, StringComparison.Ordinal))
+
+            // 別のモニターに移ったときは、絵の中身が同じでも出力の色空間を決め直して描き直す。
+            var monitorChanged = IsMonitorChanged();
+            if (!_isHidden && _forcePresentTicks <= 0 && !monitorChanged && string.Equals(description, _lastDescription, StringComparison.Ordinal))
             {
                 return false;
             }
@@ -598,6 +740,11 @@ namespace NeeView
             _textureCache.Pin(textures);
             _textureCache.Trim();
             var perfTexture = HdrPerfLog.Now;
+
+            if (monitorChanged)
+            {
+                RecheckOutput(reason);
+            }
 
             if (!Render(width, height, background, scene, textures))
             {
@@ -807,6 +954,7 @@ namespace NeeView
             _textureCache.Clear();
             _swapChain?.Dispose();
             _swapChain = null;
+            _swapChainMonitor = IntPtr.Zero;
             _outputMode = OutputMode.None;
         }
 
@@ -1074,7 +1222,37 @@ namespace NeeView
                 _outputMode = ApplyColorSpace(_swapChain);
             }
 
+            _swapChainMonitor = MonitorFromWindow(_hwnd, MonitorDefaultToNearest);
             Write($"swapchain created format={swapChainDesc.Format} size={swapChainDesc.Width}x{swapChainDesc.Height} out={_outputMode} paperWhite={_paperWhiteNits:0.0} peak={_displayPeakNits:0.0} headroom={GetDisplayHeadroomLog2():0.###}");
+        }
+
+        /// <summary>
+        /// 子ウィンドウのいるモニターが、スワップチェーンを作ったときと変わっていたら、
+        /// 出力の色空間、SDRの白の明るさ、モニターの最大の明るさを決め直す。
+        /// 表示エリアを別ウィンドウにすると、別のモニターに出ることがある。
+        /// </summary>
+        /// <remarks>
+        /// スワップチェーンは作り直さない。作り直すと、捨ててから次のPresentまでのあいだに子ウィンドウの絵が無くなるため。
+        /// バッファの形式はどちらのモニターでも使える組み合わせになる（HDR10の形式はSDRの出力にも使え、浮動小数点の形式はscRGBにも使える）。
+        /// HDRでないモニターに移ったときは、SDRで出力する。
+        /// </remarks>
+        private void RecheckOutput(string reason)
+        {
+            if (_swapChain is null || _hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            var monitor = MonitorFromWindow(_hwnd, MonitorDefaultToNearest);
+            if (monitor == _swapChainMonitor)
+            {
+                return;
+            }
+
+            var previous = _outputMode;
+            _swapChainMonitor = monitor;
+            _outputMode = ApplyColorSpace(_swapChain);
+            Write($"output rechecked reason={reason} monitor=0x{monitor.ToInt64():X} out={previous}->{_outputMode} paperWhite={_paperWhiteNits:0.0} peak={_displayPeakNits:0.0} headroom={GetDisplayHeadroomLog2():0.###}");
         }
 
         /// <summary>

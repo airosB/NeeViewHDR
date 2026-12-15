@@ -34,6 +34,9 @@ namespace NeeView
         private static int _started;
         private static IntPtr _parentHwnd;
 
+        // 記録する対象のウィンドウを差し替えた回数。変わったら、対象のウィンドウのいるモニターを選び直す。
+        private static int _targetVersion;
+
         /// <summary>
         /// 記録を始める。2 回目以降は、記録する対象のウィンドウを差し替えるだけになる。
         /// </summary>
@@ -44,7 +47,11 @@ namespace NeeView
                 return;
             }
 
-            Interlocked.Exchange(ref _parentHwnd, parentHwnd);
+            if (Interlocked.Exchange(ref _parentHwnd, parentHwnd) != parentHwnd)
+            {
+                Interlocked.Increment(ref _targetVersion);
+            }
+
             if (Interlocked.Exchange(ref _started, 1) != 0)
             {
                 return;
@@ -63,9 +70,10 @@ namespace NeeView
         {
             while (true)
             {
+                var retarget = false;
                 try
                 {
-                    CaptureUntilLost();
+                    retarget = CaptureUntilLost();
                 }
                 catch (Exception ex)
                 {
@@ -73,17 +81,23 @@ namespace NeeView
                 }
 
                 // 画面のモードが変わったときなどは受け取りが切れるので、少し待ってからやり直す。
-                Thread.Sleep(500);
+                // 対象のウィンドウを差し替えたときは、すぐにやり直す。
+                if (!retarget)
+                {
+                    Thread.Sleep(500);
+                }
             }
         }
 
-        private static void CaptureUntilLost()
+        /// <returns>対象のウィンドウが差し替えられて止めたとき true</returns>
+        private static bool CaptureUntilLost()
         {
+            var version = Volatile.Read(ref _targetVersion);
             var parent = Interlocked.CompareExchange(ref _parentHwnd, IntPtr.Zero, IntPtr.Zero);
             if (!GetWindowRect(parent, out var windowRect))
             {
                 Write("window not found");
-                return;
+                return false;
             }
 
             var centerX = (windowRect.Left + windowRect.Right) / 2;
@@ -119,7 +133,7 @@ namespace NeeView
             if (targetAdapter is null || targetOutput is null)
             {
                 Write("output not found");
-                return;
+                return false;
             }
 
             using var adapterScope = targetAdapter;
@@ -133,7 +147,7 @@ namespace NeeView
                 device?.Dispose();
                 context?.Dispose();
                 Write($"device creation failed result={created}");
-                return;
+                return false;
             }
 
             using var deviceScope = device;
@@ -143,11 +157,13 @@ namespace NeeView
             if (duplication is null)
             {
                 Write("duplication not available");
-                return;
+                return false;
             }
 
             var format = duplication.Description.ModeDescription.Format;
-            Write($"start output={targetOutput.Description.DeviceName} desktop=({desktop.Left},{desktop.Top},{desktop.Right - desktop.Left}x{desktop.Bottom - desktop.Top}) format={format}");
+            var rotation = duplication.Description.Rotation;
+            Write($"start output={targetOutput.Description.DeviceName} desktop=({desktop.Left},{desktop.Top},{desktop.Right - desktop.Left}x{desktop.Bottom - desktop.Top}) format={format} rotation={rotation}");
+            var outOfRangeLogged = false;
 
             using var staging = device.CreateTexture2D(new Texture2DDescription
             {
@@ -168,6 +184,26 @@ namespace NeeView
 
             while (true)
             {
+                // 表示エリアを別ウィンドウにしたときなどは、新しいウィンドウのいるモニターで記録し直す。
+                if (Volatile.Read(ref _targetVersion) != version)
+                {
+                    Write("target changed");
+                    return true;
+                }
+
+                // ウィンドウを別のモニターへ動かしたときも、そのモニターで記録し直す。
+                // 選ぶときと同じく、ウィンドウの中央がどのモニターにあるかで決める。
+                if (GetWindowRect(parent, out var currentRect))
+                {
+                    var currentX = (currentRect.Left + currentRect.Right) / 2;
+                    var currentY = (currentRect.Top + currentRect.Bottom) / 2;
+                    if (currentX < desktop.Left || currentX >= desktop.Right || currentY < desktop.Top || currentY >= desktop.Bottom)
+                    {
+                        Write("target moved to another output");
+                        return true;
+                    }
+                }
+
                 var acquired = duplication.AcquireNextFrame(100, out var frameInfo, out var resource);
                 if (acquired.Code == Vortice.DXGI.ResultCode.WaitTimeout.Code)
                 {
@@ -178,7 +214,7 @@ namespace NeeView
                 {
                     resource?.Dispose();
                     Write($"acquire failed hr=0x{acquired.Code:X8}");
-                    return;
+                    return false;
                 }
 
                 try
@@ -196,9 +232,30 @@ namespace NeeView
 
                     using (var texture = resource.QueryInterface<ID3D11Texture2D>())
                     {
-                        for (var i = 0; i < sampleYs.Length; i++)
+                        // 範囲の外をコピーすると、記録用のデバイスが失われる（DXGI_ERROR_DEVICE_REMOVED）ことがあるので、先に全部の点を確かめる。
+                        var textureDesc = texture.Description;
+                        var points = new (int X, int Y)[sampleYs.Length];
+                        var inRange = true;
+                        for (var i = 0; i < sampleYs.Length && inRange; i++)
                         {
-                            var box = new Box((int)sampleX, (int)sampleYs[i], 0, (int)sampleX + 1, (int)sampleYs[i] + 1, 1);
+                            points[i] = ToTexturePoint((int)sampleX, (int)sampleYs[i], desktop, rotation);
+                            inRange = points[i].X >= 0 && points[i].Y >= 0 && points[i].X < textureDesc.Width && points[i].Y < textureDesc.Height;
+                        }
+
+                        if (!inRange)
+                        {
+                            if (!outOfRangeLogged)
+                            {
+                                outOfRangeLogged = true;
+                                Write($"sample out of range texture={textureDesc.Width}x{textureDesc.Height} rotation={rotation}");
+                            }
+
+                            continue;
+                        }
+
+                        for (var i = 0; i < points.Length; i++)
+                        {
+                            var box = new Box(points[i].X, points[i].Y, 0, points[i].X + 1, points[i].Y + 1, 1);
                             context.CopySubresourceRegion(staging, 0, (uint)i, 0, 0, texture, 0, box);
                         }
                     }
@@ -236,6 +293,24 @@ namespace NeeView
                     duplication.ReleaseFrame();
                 }
             }
+        }
+
+        /// <summary>
+        /// 画面の座標（画面の左上を原点とする）を、受け取った絵の中の座標に直す。
+        /// 回転させたモニターでは、Desktop Duplication の絵は回転させる前の向きで届く（縦置きのモニターなら横長の絵になる）。
+        /// 向きの対応は Microsoft の Desktop Duplication のサンプルの考え方に合わせたもので、実機の絵と見比べてはいない。
+        /// </summary>
+        private static (int X, int Y) ToTexturePoint(int x, int y, Vortice.RawRect desktop, ModeRotation rotation)
+        {
+            var desktopWidth = desktop.Right - desktop.Left;
+            var desktopHeight = desktop.Bottom - desktop.Top;
+            return rotation switch
+            {
+                ModeRotation.Rotate90 => (y, desktopWidth - 1 - x),
+                ModeRotation.Rotate180 => (desktopWidth - 1 - x, desktopHeight - 1 - y),
+                ModeRotation.Rotate270 => (desktopHeight - 1 - y, x),
+                _ => (x, y),
+            };
         }
 
         private static IDXGIOutputDuplication? CreateDuplication(IDXGIOutput output, ID3D11Device device)

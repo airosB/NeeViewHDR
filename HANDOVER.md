@@ -5,6 +5,7 @@
 以下をそのまま次のエージェントに渡す。
 
 1. 最初に読む
+   - この HANDOVER の「作業中（2026-12-15）: 表示エリアの別ウィンドウ化への対応」の節（下の 4. の 1 番目）。
    - この HANDOVER の「作業中（2026-12-14）: 広色域とゲインマップの読み方の修正」の節（下の 4. より先に依頼者の指示で行った作業）。
    - この HANDOVER の「作業中（2026-12-12）」の節の全体（経緯、実装、実機確認、タイトルの変更への対策、テクスチャの先読み、未対応）。
    - 背景として、「調査中（2026-12-07）」の節の「画面に送られた絵の記録」と「3 回目の実機確認」。黒が出た仕組みの調べ方と結論が書いてある。
@@ -13,7 +14,7 @@
    - 新方式（表示エリア全体を覆う 1 つの子ウィンドウ `HdrViewPresenter`）は、`NEEVIEW_HDR_VIEW_PRESENTER=1` のときだけ有効。標準はまだ旧方式（ページごとの `HdrSwapChainHost`）。
    - `HdrWindowTextGuard` は、HDR 表示がオンなら新旧どちらの方式でも有効。
    - 実機で確認済み: ページ送りの黒と暗転の解消、先読みによるページ移動から Present まで 3〜7ms。
-   - 変更はすべて未コミット。コミットは依頼者が行うので、エージェントはコミットしない。
+   - 2026-12-14 までの変更はコミット `a5b0d4974` までに入っている。2026-12-15 の「表示エリアの別ウィンドウ化への対応」は未コミット。コミットは依頼者が行うので、エージェントはコミットしない。
 3. 守ること
    - ページ送りで、子ウィンドウの表示・非表示、重なり順、位置を変えない。画面の切り替えは、同じスワップチェーンへの Present 1 回で行う。
    - 次のページのテクスチャがそろうまで Present しない（前の絵を出したままにする）。準備のできていない絵や、SDR を先に出してから HDR にする表示はしない。watchdog などで表示を強制しない。
@@ -24,10 +25,10 @@
    - コードのコメントは自然な日本語にする（依頼者の CLAUDE.md の方針）。
    - 依頼者のモニター（INNOCN GA32V1M、mini-LED。HDR 表示中はローカルディミングを完全には切れない）では、「次の画像が暗く出てから安定する」見え方がある。`HDROUT` で PC の出力の明るさが最初から一定なら、モニター側の反応として追わない。
 4. 次の作業（依頼者に優先順位を確認してから始める。決まらなければ上から）
-   1. 表示エリアの別ウィンドウ化（`MainViewManager`、`MainViewWindow`）への対応。HwndHost は WPF の木の付け替えで子ウィンドウを壊さず、`SetParent` で親を付け替える。`BuildWindowCore` は呼ばれない。親の変化を検出して、新しい親の `WS_CLIPCHILDREN` を外す、`HdrOutputProbe` の対象を変える、必要ならスワップチェーンを作り直して Present し直す。`HdrWindowTextGuard` は `MainViewWindow` にも付けてある。
-   2. モニターの移動、Windows 側の HDR のオンとオフ、DPI の変化、デバイスの消失（Present や `CreateTexture2D` の `DXGI_ERROR_DEVICE_REMOVED`）への対応。出力の色空間を確かめ直し、スワップチェーンを作り直す。HDR でないモニターでの扱い（子ウィンドウを隠すか、SDR で出力するか）も決める。
+   1. 表示エリアの別ウィンドウ化（`MainViewManager`、`MainViewWindow`）への対応。2026-12-15 に対応済み（実機確認済み）。下の「作業中（2026-12-15）」の節。
+   2. モニターの移動（2026-12-15 に、別のモニターに移ったときに出力の色空間と SDR の白を決め直すところまで対応済み。実機確認済み）、Windows 側の HDR のオンとオフ、DPI の変化、デバイスの消失（Present や `CreateTexture2D` の `DXGI_ERROR_DEVICE_REMOVED`）への対応。出力の色空間を確かめ直し、スワップチェーンを作り直す。HDR でないモニターでの扱い（子ウィンドウを隠すか、SDR で出力するか）も決める。
    3. 背景。市松模様、カスタム（画像）の背景、透過画像の下のページの背景（`PageBackgroundSource`）。いまは単色以外は黒で代わりに塗っている。
-   4. SDR の白の明るさ。いまは 203nits 固定。Windows の「SDR コンテンツの明るさ」（`DisplayConfigGetDeviceInfo` の SDR white level）に合わせるか、HDR の画像にも使うかは依頼者に確認する。
+   4. SDR の白の明るさ。2026-12-14 に対応済み（Windows の「SDR コンテンツの明るさ」に合わせる。実機確認済み）。起動中に Windows の設定を変えたときの追従は、2. と一緒に扱う。
    5. パノラマ表示（複数のコンテナが同時に見える）の確認。
    6. 新方式を標準にする。スイッチを反転し、旧方式に戻すスイッチ（たとえば `NEEVIEW_HDR_LEGACY_HOST=1`）を用意する。
    7. 依頼者の確認後、旧方式を削除する。対象は `HdrSwapChainHost` の子ウィンドウまわり（`HDRHOLD`、`HDRTRACE`、破棄の後回しなど）、`HdrSwapChainImageContentControl`、`ImageViewContentStrategy` の切り替えの重ね合わせと `HDRGEN`、`ViewContent.ContainsHdrSwapChainContent`、`PageFrameContainer` の HDR の分岐。共有のデバイス、payload の管理、色空間の関数など新方式が使っているものは、新しいクラスに移してから消す。
@@ -48,6 +49,62 @@
    - `HDRTEX: upload source=prefetch|demand ...`、`evict reason=...`。
    - `HDRWIN: settext handled`。ページ送りのあいだに `visible-removed` が出たら、タイトルの対策が効いていない。
    - `tools/HdrDiag/Extract-HdrTimeline.ps1` で上のタグの行を抜き出せる。
+
+## 作業中（2026-12-15）: 表示エリアの別ウィンドウ化への対応（新方式のみ、実機確認済み）
+
+### 経緯
+- 依頼者の決定で、次の作業の 1 番目（表示エリアの別ウィンドウ化、UI の名前は「メインビュー ウィンドウ」）から始めた。
+
+### 調べたこと（WPF のソース、dotnet/wpf の main）
+- `HwndHost.BuildOrReparentWindow`: `PresentationSource` が無くなると、子ウィンドウを壊さずに `SystemResources` の通知用の見えないウィンドウへ `SetParent` で預ける（`IsVisible` が false になるので `SW_HIDE` も来る）。新しい `HwndSource` に入ると、`SetParent` で親を付け替える。`BuildWindowCore` が呼ばれるのは、子ウィンドウのハンドルが 0 のときだけ。
+- `Window` は `WM_CLOSE` の処理（`CloseWindowFromWmClose`）で `ClearRootVisual()` を呼び、ウィンドウを壊す前に中身を外す。そのため `MainViewWindow` を閉じても（コマンドでも閉じるボタンでも）、子ウィンドウは親ごと壊されず、先に預けられる。
+- `HwndHost.WndProc` は `WM_NCDESTROY` で子ウィンドウのハンドルを 0 にする。何かの理由で子ウィンドウが親ごと壊されると、`DestroyWindowCore` を通らずに `BuildWindowCore` がもう一度呼ばれる。
+- `MainViewWindow` は `AllowsTransparency` を使っていない（レイヤードウィンドウではない）ので、flip model のスワップチェーンは映るはず。
+- 別ウィンドウにするとき（`MainViewManager.Floating`）は、メインウィンドウから外す、預ける、`MainViewWindow.Show()` で付け替える、の順。戻すとき（`Docking`）は、`MainViewWindow.Close()` で預ける、メインウィンドウに付け替える、の順。
+
+### 変更
+- `HdrViewPresenter`:
+  - 親の付け替えを `PresentationSource.AddSourceChangedHandler`、`OnWindowPositionChanged`、`Evaluate` の始めの 3 か所で確かめる（`CheckParent`。`GetParent` が今の `HwndSource` と同じで、前の親と違うとき）。変わっていたら `PrepareParentWindow`（新しい親の `WS_CLIPCHILDREN` を外す、`HdrDisplayEnvironment.SetViewWindow`、`HdrOutputProbe.EnsureStarted`）を呼び、絵を出し直す（隠していなければ `_forcePresentTicks = 2`）。ログ: `HDRVIEW: window reparent parent= previous= reason= hidden=`。
+  - WPF の木から外れているあいだ（`PresentationSource` が無いとき）は `Evaluate` で何もしない。外れていると表示中のページが 0 個に見え、`empty` で子ウィンドウを隠す処理に入る。そうなると WPF の画像を戻すので、新しいウィンドウで SDR の画像が先に出る。何もしないので、`IsCoveringImages` も付け替えのあいだ変わらない（新しいウィンドウで子ウィンドウが合成されるまでは、ページの背景の色が見える）。
+  - （1 回目の確認で、下の「1 回目の確認を受けた変更」に置き換えた）付け替えたあと最初に描くときに、子ウィンドウのいるモニター（`MonitorFromWindow`）がスワップチェーンを作ったときと違えば、`ApplyColorSpace` で出力の色空間、SDR の白の明るさ、モニターの最大の明るさを決め直す（`RecheckOutput`）。スワップチェーンは作り直さない（捨ててから Present するまでのあいだ絵が無くなるため）。HDR10 の形式（R10G10B10A2）は SDR の出力にも、FP16 は scRGB にも使える。HDR でないモニターに移ったときは SDR で出力する（隠すかどうかは 2. で決める）。ログ: `HDRVIEW: output rechecked reason=reparent monitor= out=前->後 paperWhite= peak= headroom=`。
+  - `BuildWindowCore` が 2 回目に呼ばれたとき（上の `WM_NCDESTROY` の場合）は、前のスワップチェーンと借りていたデバイスを先に返す。ログ: `HDRVIEW: window rebuild old= parent=`。ふだんは出ないはず。
+- `HdrDisplayEnvironment`: HDR の状態（`TryGetMainWindowOutputAdvancedColor`）と SDR の白の明るさ（`TryGetSdrWhiteLevelNits`）を、表示エリアのあるウィンドウ（`SetViewWindow` で設定。無いか壊れていればメインウィンドウ）のモニターで調べる（`GetTargetWindowHandle`）。前は `TryGetMainWindowOutputAdvancedColor` が UI スレッド以外では例外になって `displayConfig` だけで決めていたが、覚えておいたハンドルを使うようになった。
+- `HdrOutputProbe`: 記録する対象のウィンドウが変わったら、そのウィンドウのいるモニターを選び直して記録し直す。ログ: `HDROUT: target changed`、そのあと `start output=...`。
+- 旧方式（`HdrSwapChainHost`）は触っていない。
+
+### 心配な点、未確認
+- 付け替えたあと、HwndHost が子ウィンドウを表示する（`SW_SHOW`）のと、こちらの Present の順は決まっていない。表示が先なら、1〜2 回の更新のあいだ、預ける前の絵（大きさが違う）が出る可能性がある。
+- 別ウィンドウを出した直後の数フレームは、ページの背景の色が見える可能性がある（SDR の画像は出さない）。
+- 別ウィンドウを開いたあと、ウィンドウを別のモニターへ動かしたときの追従は未対応（2. の作業）。
+- DPI の違うモニターで別ウィンドウにしたときの位置と大きさは未確認。
+
+### 1 回目の実機確認（2026-12-15）
+- 依頼者の評価: 変な動きは無かった。
+- ログ（2 回の起動）: 付け替えは 20 回以上、すべて `window reparent ... reason=source-changed`。`window rebuild` は 0 回（子ウィンドウは一度も壊されていない）。付け替えのたびに `HDROUT: target changed` と `start output=` が出た。
+- 依頼者のモニターは 2 台。`DISPLAY1`（3840x2160、SDR の白は `level=1550`、124nits）と、縦置きの `DISPLAY2`（`desktop=(3840,-1041,2160x3840)`、`level=6000`、480nits）。どちらも HDR（`RgbFullG2084NoneP2020`、`maxNits=1030.0`）。
+- 不具合 1: 別ウィンドウが `DISPLAY2` に出た 2 回とも、出力を決め直せていなかった。t=40045 は `output rechecked` が出ず、t=64950 は `output rechecked ... paperWhite=124.0`（`DISPLAY1` の値）だったのに、その 20ms 後の `HDROUT` は `DISPLAY2` を選んでいた。付け替えの直後の最初の描画では別ウィンドウはまだ `DISPLAY1` にいて、そのあと動いたと考えられる（`SourceInitialized` で位置を戻すのは付け替えより前なので、`Floating` の `Activate` か `AutoStretchWindow` で動いたと推測。未確認）。1 回だけの確かめが早すぎた。
+- 不具合 2: `HDROUT` が `DISPLAY2` で `start` した直後に毎回 `error ... DXGI_ERROR_DEVICE_REMOVED` になり、500ms ごとにやり直していた。記録用に作った別のデバイスで、表示（共有のデバイス）には影響していない（そのあとも Present は続いていた）。回転させたモニターでは Desktop Duplication の絵が回転前の向き（横長）で届くのに、回転後の座標でコピーしていたため、範囲の外をコピーしたと考えられる。
+- 不具合 3（今回の変更の前から）: 付け替えの直前、メインウィンドウの表示エリアが代わりの中身（空の画面）になった瞬間の `HDROUT` は `[4,4,4,4,4]`。表示エリアがメインウィンドウから出ていくので、これは期待どおり。
+
+### 1 回目の確認を受けた変更（2026-12-15、実機未確認）
+- `HdrViewPresenter`: 付け替えの直後に 1 回だけ確かめるのをやめ、描くたびに子ウィンドウのいるモニターを確かめる（`IsMonitorChanged`）。変わっていれば、絵の中身が同じでも描き直し、その前に `RecheckOutput` で決め直す。ウィンドウを動かしただけでは WPF のレイアウトが変わらず描き直しの要求が来ないので、親のウィンドウの `WM_WINDOWPOSCHANGED` をフックで受け、モニターが変わっていたら描き直しを求める（`RequestRender("monitor-changed")`）。別ウィンドウに限らず、ウィンドウを別のモニターへ動かしたときにも効く（2. の一部。Windows の HDR の切り替え、DPI、デバイスの消失、HDR でないモニターでの扱いは未対応のまま）。ログ: `HDRVIEW: output rechecked reason=monitor-changed|reparent|... monitor= out= paperWhite= peak= headroom=`。
+- `HdrDisplayEnvironment.SetViewWindow` に渡すのを、親のウィンドウから子ウィンドウに変えた。DXGI がスワップチェーンの出力を決めるのも子ウィンドウの位置なので、2 台にまたがったときもそろう。
+- `HdrOutputProbe`: 回転させたモニターでは、画面の座標を回転前の絵の座標に直す（`ToTexturePoint`。向きの対応は Microsoft のサンプルの考え方に合わせたもので、実機の絵と見比べていない）。コピーの前に 5 点が絵の中にあるか確かめ、外れていればその回は記録しない（ログ: `HDROUT: sample out of range texture= rotation=`、1 回だけ）。`start` のログに `rotation=` を足した。
+
+### 2 回目の実機確認（2026-12-15）
+- ログ: ウィンドウを 2 台のモニターのあいだでドラッグするたびに `output rechecked reason=monitor-changed` が出た（`DISPLAY2` に入ると `paperWhite=480.0 headroom=1.102`、`DISPLAY1` に戻ると `124.0`、`3.054`）。メインウィンドウでも別ウィンドウでも同じ。付け替え（別ウィンドウにする、戻す）も正常。`window rebuild` は 0 回。
+- `DISPLAY1` 側の `HDROUT` に、ドラッグ中の黒（`[4,4,4,4,4]`）は無かった（ドラッグ中は測る位置も動くので、細かい明るさの比較はできない）。`DISPLAY1` に戻った瞬間の 1 回だけ、上の点が 570 前後で、次から 270 前後になる。決め直す前の `DISPLAY2` の白（480nits）で描いた絵が 1 回映ったと考えられる。2 台にまたがっているあいだは、ウィンドウの中央がないほうのモニターでは SDR の白が合わない（1 枚の絵なので、モニターごとに描き分けられない）。
+- `HDROUT` は付け替えのときしかモニターを選び直さず、ドラッグで `DISPLAY2` へ動かしても `DISPLAY1` のままだった。そのため回転の対応は確かめられていない。
+
+### 2 回目の確認を受けた変更（2026-12-15、実機未確認）
+- `HdrOutputProbe`: 記録中に、対象のウィンドウの中央が今のモニターの外に出たら、そのモニターで記録し直す。ログ: `HDROUT: target moved to another output`、そのあと `start output= ... rotation=`。
+
+### 3 回目の実機確認（2026-12-15）
+- 依頼者の評価: `DISPLAY2` に置いたときの画像の白と、`DISPLAY2` の SDR の白（メニューなど）の明るさはそろっていた。ドラッグ中に気になるちらつきは無かった。
+- ログ: ドラッグで `DISPLAY2` に入るたびに `target moved to another output` と `start output=\\.\DISPLAY2 ... rotation=Rotate270` が出た（縦置きは `Rotate270`）。`DEVICE_REMOVED` と `sample out of range` は 0 回。`DISPLAY2` で記録できた更新は 776 回、`DISPLAY1` は 854 回。
+- 回転したモニターで、5 点の上下の順番が合っているかは確かめていない（式が違っていても点は絵の中に収まるため、このログでは区別できない）。値はドラッグに合わせて変わっているので、ウィンドウの付近を測っているとは考えられる。
+- ウィンドウの中央がどのモニターにも無いあいだ（最小化と推測）、`output not found` が 500ms ごとに出る。記録用の処理だけの話なので、そのままにしている。
+- 1. の作業（表示エリアの別ウィンドウ化）は、ここまでで完了とする。
 
 ## 作業中（2026-12-14）: 広色域とゲインマップの読み方の修正（新方式のみ、実機未確認）
 
