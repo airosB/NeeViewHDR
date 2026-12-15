@@ -1175,6 +1175,7 @@ namespace NeeView
 
             if (waiting.Count > 0)
             {
+                _textureCache.Reserve(scene.Select(e => e.Control.Bitmap));
                 var holdDescription = "texture:" + string.Join(",", waiting);
                 if (!string.Equals(holdDescription, _lastHoldDescription, StringComparison.Ordinal))
                 {
@@ -1257,10 +1258,16 @@ namespace NeeView
         /// <summary>
         /// 表示中のページの中身を集める。
         /// </summary>
+        /// <remarks>
+        /// 子ウィンドウと重ならないページ（パノラマで画面の外にあるページなど）は、数には入れるが、待つ対象にも描く対象にもしない。
+        /// 入れると、見えないページの読み込みやテクスチャを待って絵が止まるうえに、テクスチャの上限を超えて作り直しをくり返すことがある。
+        /// 数に入れるのは、画像を画面の外までパンしたときに子ウィンドウを隠さないため（背景だけの絵を出す）。
+        /// </remarks>
         /// <returns>表示中のページの数</returns>
         private int CollectScene(List<HdrViewImageContentControl> items, List<string> pending, ref string? nonPresentable)
         {
             var count = 0;
+            var viewRect = new Rect(RenderSize);
             var stack = new Stack<DependencyObject>();
             stack.Push(_scanRoot);
             while (stack.Count > 0)
@@ -1279,6 +1286,11 @@ namespace NeeView
                     }
 
                     count++;
+                    if (!IsInView(viewContent, viewRect))
+                    {
+                        continue;
+                    }
+
                     if (viewContent.State == ViewContentState.Loading || viewContent.State == ViewContentState.None)
                     {
                         pending.Add(viewContent.Page?.ToString() ?? "?");
@@ -1303,6 +1315,30 @@ namespace NeeView
             }
 
             return count;
+        }
+
+        /// <summary>
+        /// ページが子ウィンドウと重なっているか。
+        /// </summary>
+        /// <remarks>
+        /// 子ウィンドウの大きさがまだ決まっていないときと、位置を求められないときは、重なっているものとして扱う（見えるページを待たずに描かないため）。
+        /// </remarks>
+        private bool IsInView(ViewContent viewContent, Rect viewRect)
+        {
+            if (viewRect.Width <= 0.0 || viewRect.Height <= 0.0)
+            {
+                return true;
+            }
+
+            try
+            {
+                var bounds = viewContent.TransformToVisual(this).TransformBounds(new Rect(viewContent.RenderSize));
+                return bounds.IntersectsWith(viewRect);
+            }
+            catch (InvalidOperationException)
+            {
+                return true;
+            }
         }
 
         private bool SetHidden(string reason)
@@ -2319,6 +2355,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         private readonly List<Entry> _entries = new();
         private readonly LinkedList<Entry> _queue = new();
         private readonly HashSet<HdrViewTexture> _pinned = new();
+        private readonly HashSet<Entry> _reserved = new();
         private ID3D11Device? _device;
         private bool _isWorkerRunning;
         private int _version;
@@ -2449,15 +2486,40 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
         /// <summary>
         /// 表示中の絵が使っているテクスチャを、捨てないようにする。UI スレッドで呼ぶ。
+        /// 次の絵のために取っておいたもの（Reserve）は、ここで取り消す。
         /// </summary>
         public void Pin(IEnumerable<HdrViewTexture> textures)
         {
             lock (_lock)
             {
                 _pinned.Clear();
+                _reserved.Clear();
                 foreach (var texture in textures)
                 {
                     _pinned.Add(texture);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 次の絵に使う画像のテクスチャを、すべてそろうまで捨てないようにする。まだ作っている途中のものも、できた時点で守られる。UI スレッドで呼ぶ。
+        /// </summary>
+        /// <remarks>
+        /// 表示中の絵の分（Pin）は捨てられないので、上限を超えると次の絵の分から捨てられる。
+        /// 守らないと、作っては捨てるのをくり返して、いつまでもそろわないことがある（パノラマで多くのページが見えているときなど）。
+        /// そのあいだは上限を超えてもよい。超えるのは、表示中の絵と次の絵の 2 組分まで。
+        /// </remarks>
+        public void Reserve(IEnumerable<BitmapSource> bitmaps)
+        {
+            lock (_lock)
+            {
+                _reserved.Clear();
+                foreach (var bitmap in bitmaps)
+                {
+                    if (Find(bitmap) is Entry entry)
+                    {
+                        _reserved.Add(entry);
+                    }
                 }
             }
         }
@@ -2489,7 +2551,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                     }
 
                     var oldest = _entries
-                        .Where(e => e.Texture is not null && !_pinned.Contains(e.Texture))
+                        .Where(e => e.Texture is not null && !_pinned.Contains(e.Texture) && !_reserved.Contains(e))
                         .OrderBy(e => e.LastUsed)
                         .FirstOrDefault();
                     if (oldest is null)
@@ -2516,6 +2578,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 _entries.Clear();
                 _queue.Clear();
                 _pinned.Clear();
+                _reserved.Clear();
             }
         }
 
@@ -2536,6 +2599,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         {
             var entry = _entries[index];
             _entries.RemoveAt(index);
+            _reserved.Remove(entry);
             if (entry.IsQueued)
             {
                 _queue.Remove(entry);

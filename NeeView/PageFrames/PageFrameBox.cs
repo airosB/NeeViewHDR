@@ -1692,7 +1692,6 @@ namespace NeeView.PageFrames
         /// HDR 表示を切り替えたときに、コンテナの表示を切り替え先に合わせる。
         /// </summary>
         /// <remarks>
-        /// HDR 表示では、選択中のコンテナだけを表示する（KeepOnlyContainerVisible）。HDR 表示の子ウィンドウは、表示されているコンテナの中身をすべて描こうとするため。
         /// HDR 表示がオフのあいだにページを移動すると、ほかのコンテナも表示に戻る（ResetFade）。
         /// そのまま HDR 表示をオンにすると、画面の外のコンテナに残った SDR の中身が描けないので、次にページを移動するまで HDR の絵が出ない。
         /// オフにするときは、フェードの設定でも選択中のコンテナをフェードインし直さないよう、ResetFade だけにする。
@@ -1701,12 +1700,33 @@ namespace NeeView.PageFrames
         {
             if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
             {
-                _containers.KeepOnlyContainerVisible(_selected.Node);
-                Trace.WriteLine("HDRDBG: Keep only selected container visible after HDR display was turned on.");
+                UpdateContainerVisibilityInHdr(_selected.Node, "after HDR display was turned on");
             }
             else
             {
                 _containers.ResetFade();
+            }
+        }
+
+        /// <summary>
+        /// HDR 表示のときのコンテナの表示を決める。
+        /// </summary>
+        /// <remarks>
+        /// パノラマでないときは、選択中のコンテナだけを表示する（KeepOnlyContainerVisible）。HDR 表示の子ウィンドウは、表示されているコンテナの中身をすべて描こうとするため。
+        /// パノラマでは隣のページも画面に見えるので、すべてのコンテナを表示する。
+        /// 隠すと、隣のページが描かれないうえに、画面の中央のページを選び直すとき（GetViewContainer）の候補からも外れる。
+        /// </remarks>
+        private void UpdateContainerVisibilityInHdr(LinkedListNode<PageFrameContainer> node, string reason)
+        {
+            if (_context.IsPanorama)
+            {
+                _containers.ResetFade();
+                Trace.WriteLine($"HDRDBG: Keep all containers visible in panorama ({reason}).");
+            }
+            else
+            {
+                _containers.KeepOnlyContainerVisible(node);
+                Trace.WriteLine($"HDRDBG: Keep only selected container visible ({reason}).");
             }
         }
 
@@ -1719,8 +1739,7 @@ namespace NeeView.PageFrames
         {
             if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
             {
-                _containers.KeepOnlyContainerVisible(node);
-                Trace.WriteLine("HDRDBG: Keep only selected container visible in HDR mode.");
+                UpdateContainerVisibilityInHdr(node, "frame update");
                 return;
             }
 

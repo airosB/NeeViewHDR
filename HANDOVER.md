@@ -10,7 +10,7 @@
 2. 現在の状態
    - HDR 表示は、表示エリア全体を覆う 1 つの子ウィンドウ `HdrViewPresenter` だけで描く（下の「いまの仕組み」）。
    - 実機で確認済み: ページ送りの黒と暗転の解消、先読みによるページ移動から Present まで 3〜7ms、広色域とゲインマップ、Windows の「SDR コンテンツの明るさ」への追従、表示エリアの別ウィンドウ化、モニターの移動、Windows の HDR の切り替え、DPI の変化、HDR でないモニターでの SDR の出力。
-   - 2026-12-15 の「Windows の設定の変化とデバイスの消失への対応」と、この HANDOVER の整理は未コミット。それより前はコミット `c28950b98` までに入っている。コミットは依頼者が行うので、エージェントはコミットしない。git のインデックスも触らない。
+   - 2026-12-15 の「Windows の設定の変化とデバイスの消失への対応」と HANDOVER の整理は、コミット `ac7e66017` に入っている。パノラマの修正（下の作業 2）は未コミット。コミットは依頼者が行うので、エージェントはコミットしない。git のインデックスも触らない。
 3. 守ること
    - ページ送りで、子ウィンドウの表示・非表示、重なり順、位置を変えない。画面の切り替えは、同じスワップチェーンへの Present 1 回で行う。
    - 次のページのテクスチャがそろうまで Present しない（前の絵を出したままにする）。準備のできていない絵や、SDR を先に出してから HDR にする表示はしない。watchdog などで表示を強制しない。
@@ -22,7 +22,9 @@
    - 依頼者のモニター（INNOCN GA32V1M、mini-LED。HDR 表示中はローカルディミングを完全には切れない）では、「次の画像が暗く出てから安定する」見え方がある。`HDROUT` で PC の出力の明るさが最初から一定なら、モニター側の反応として追わない。
 4. 次の作業（依頼者に優先順位を確認してから始める。決まらなければ上から）
    1. 背景。市松模様、カスタム（画像）の背景、透過画像の下のページの背景（`PageBackgroundSource`）。いまは単色以外は黒で代わりに塗っている（`HdrViewPresenter.GetBackgroundColor`）。透過画像は表示エリアの背景色と合成している。
-   2. パノラマ表示（複数のコンテナが同時に見える）の確認。HDR 表示では選択中以外のコンテナを `KeepOnlyContainerVisible` で隠すので、隣のページが見えない可能性がある（コードを読んだだけで、確かめていない）。`IsReadyToPageMove` はパノラマでは無効になる。
+   2. パノラマ表示の確認の続き。2026-12-15 の実機確認で、ページ送りでは隣のページも描けていた（`present ... items=3`）。HDR 表示をオフからオンにすると、次のページ移動まで選択中のページしか出ない不具合があった（`items=1`）。パノラマではコンテナを隠さないように直した（`PageFrameBox.UpdateContainerVisibilityInHdr`）。HDR 表示のオンで隣のページが出ること、ドラッグでスクロールしたときにページ番号が追いかけること、パノラマのオンとオフの切り替えは、依頼者が確認済み（ホイールは依頼者の設定ではズーム）。
+      - その版では、何ページか一気に送ると表示が止まり、別のフォルダーに移るまで変わらなくなった。すべてのコンテナを表示にしたので、画面の外に残ったコンテナ（7〜8 ページ分）まで描こうとし、テクスチャが上限（768MB、1 枚 90MB 前後）を超えた。表示中の絵の分は `Pin` で守られるので、次の絵の分が作るそばから `lru` で捨てられ、いつまでもそろわなかった。
+      - 直したこと（2026-12-15 に実機で確認済み。1 回の絵は最大 4 ページ、同じ画像の作り直しは数秒以上あいだが空いていて、くり返しは無い。ページ移動から Present までの最長は、起動直後の読み込みの 973ms）: `CollectScene` が子ウィンドウと重ならないページを待つ対象・描く対象から外す（`IsInView`。数には入れるので、子ウィンドウを隠す判断は変わらない）。`HdrViewTextureCache.Reserve` で、次の絵に使う画像のテクスチャをそろうまで捨てない（そのあいだは上限を超える）。
    3. 片付け。呼ばれていない CPU の合成（`UltraHdrImageProcessor.TryCreateHdrBitmap` と、それだけが使うキャッシュや表。`BitmapPictureSource` の `_cachedHdrBitmap` などのキャッシュも、まだ使われているかは確かめていない）、`tools/HdrDiag/Extract-HdrTimeline.ps1` の出なくなったタグ（`HDRCHK`、`HDRGEN`、`HDRHOLD`、`HDRPATH`、`HDRTRACE`、`HDRVIS`、`useTrueHdrSwapChain=`）、`PageFrameContainer` などの HDR の分岐のうち新方式で要らないもの（外すなら 1 つずつ実機で確かめる。下の「ページの表示まわりの HDR の分岐」）。
 5. ビルド
    - WSL から `dotnet.exe build NeeView/NeeView.csproj -c Debug -p:Platform=x64 -p:BuildProjectReferences=false -nologo -v minimal`。依存も含めたビルドは、SevenZip が `netstandard2.0` のエラーを出すことがある。
@@ -59,6 +61,8 @@
 ### テクスチャ（`HdrViewTextureCache`）
 - 作業用のスレッド 1 本で作る。画像のデコードが終わった時点（`ImageViewSourceStrategy.LoadCoreAsync`）で先読みを頼み、ページ側を作ったときに表示用として頼む（先読みより先）。上限は 10 枚、768MB。画像は弱い参照で持つ。凍結されていない画像は作れないので、子ウィンドウを隠す（`upload-failed`）。
 - 作業用のスレッドは、デバイスの参照を 1 つ増やして使う（UI スレッドがデバイスを捨てても使い続けられるように）。
+- 表示中の絵のテクスチャ（`Pin`）と、次の絵に使う画像のテクスチャ（`Reserve`）は捨てない。上限を超えても、この 2 組は残す（パノラマで多くのページが見えているとき、作っては捨てるのをくり返して絵が止まったため）。
+- 子ウィンドウと重ならないページは、待つ対象にも描く対象にもしない（`CollectScene` の `IsInView`）。
 
 ### 色とゲインマップ
 - sRGB でない行列のプロファイル（ICC の `rXYZ` など、`curv` / `para` のトーンカーブ）が付いた画像は、WPF の変換を通さずにデコードし（`BitmapPictureSource.TryCreateWideGamutBitmap`、`HdrSourceColorProfile`）、GPU でトーンカーブと行列をかける。WPF に描く絵は `ColorConvertedBitmap`。WebP、LUT だけのプロファイル、RGB 以外、sRGB とほぼ同じプロファイルは対象外。
@@ -72,7 +76,9 @@
 
 ### ページの表示まわりの HDR の分岐
 - `PageFrameContext.IsReadyToPageMove`: HDR 表示では常に有効（読み込み前に次のコンテナが選ばれ、読み込み中の画面が見えたため）。読み込み中の画面にファイル名と進捗が出なくなる。パノラマでは無効。
-- `PageFrameBox`: HDR 表示ではフェードをやめてすぐ切り替える。選択中以外のコンテナを隠す（`KeepOnlyContainerVisible`。子ウィンドウは表示されているコンテナの中身をすべて描こうとするため）。HDR 表示を切り替えたときもコンテナの表示を合わせる（`UpdateContainerVisibilityForHdr`）。
+- `PageFrameBox`: HDR 表示ではフェードをやめてすぐ切り替える。パノラマでないときは選択中以外のコンテナを隠す（`KeepOnlyContainerVisible`。子ウィンドウは表示されているコンテナの中身をすべて描こうとするため）。パノラマではすべて表示する（`UpdateContainerVisibilityInHdr`）。HDR 表示を切り替えたときもコンテナの表示を合わせる（`UpdateContainerVisibilityForHdr`）。
+  - 直す前のパノラマで隣のページが見えていたのは、ページ送りのたびに `PageFrameContainerFiller` が作り直しの印の付いた隣のコンテナを `SetStable(true)` で表示に戻していたため。`SetStable` は `IsHitTestVisible` を戻さないので、隣のコンテナは `GetViewContainer`（画面の中央のページを選び直す処理）の候補から外れたままだった。
+  - パノラマで速くページを送ると、読み込みが追いつくまで前の絵を出したまま止まる（実機のログで約 850ms）。決まりどおりの動き。
 - ページの削除のあとは、読み込みを待たずに選択を切り替える（`forceSelection`）。末尾のページを削除したときは、操作できない状態でもページのコンテナを仮に選ぶ（`SelectTargetNode`。Debug ビルドの `Debug.Assert` で落ちたため）。
 - `PageFrameContainerCollection.SetDirty`: 使い回し用に取っておいたコンテナ（`_recycledContainers`）にも作り直しの印を付ける（HDR 表示のオフのあいだに作った SDR の中身が残らないように）。
 - このフォークでは `PageFrameContainerFactory.Update` が別ページでも `PageFrameContent` を使い回す（upstream は `IsMatch` のときだけ）。そのため `PageFrameTransformAccessor.SetSourceKey` でズーム・パンのキーを付け替え、`ResetPerSlotTransform` で前のページのズーム・パンを消している。
