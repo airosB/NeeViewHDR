@@ -81,6 +81,7 @@
   - パノラマで速くページを送ると、読み込みが追いつくまで前の絵を出したまま止まる（実機のログで約 850ms）。決まりどおりの動き。
 - ページの削除のあとは、読み込みを待たずに選択を切り替える（`forceSelection`）。末尾のページを削除したときは、操作できない状態でもページのコンテナを仮に選ぶ（`SelectTargetNode`。Debug ビルドの `Debug.Assert` で落ちたため）。
 - `PageFrameContainerCollection.SetDirty`: 使い回し用に取っておいたコンテナ（`_recycledContainers`）にも作り直しの印を付ける（HDR 表示のオフのあいだに作った SDR の中身が残らないように）。
+- 読み込み前に作ったページ要素は、大きさとして直前のページの大きさ（`PageContent.UndefinedSize`）を仮に持つ。`ViewContent.LoadViewSourceAsync` は、そのあいだ（`PageDataSource.PictureInfo` が null）は要求サイズを `Size.Empty`（元の大きさ）にする。仮の大きさで作ると、先読みの外へ飛んだとき（Home キーなど）に縦横比の違う引き伸ばされた絵ができ、子ウィンドウはビットマップの縦横比で描くので、横長の画像が一瞬縦長に出た。
 - このフォークでは `PageFrameContainerFactory.Update` が別ページでも `PageFrameContent` を使い回す（upstream は `IsMatch` のときだけ）。そのため `PageFrameTransformAccessor.SetSourceKey` でズーム・パンのキーを付け替え、`ResetPerSlotTransform` で前のページのズーム・パンを消している。
 
 ### スイッチ（環境変数 / AppContext）

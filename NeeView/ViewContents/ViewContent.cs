@@ -300,7 +300,11 @@ namespace NeeView
             if (_disposedValue) return;
 
             NVDebug.AssertMTA();
-            var pictureSize = _viewContentSize.GetPictureSize();
+
+            // 読み込み前に作られたページ要素は、大きさとして直前のページの大きさを仮に持っている（PageContent.UndefinedSize）。
+            // その大きさで画像を作ると、縦横比の違う引き伸ばされた絵になる。そのときは元の大きさで作り、
+            // 正しい大きさは読み込みのあとにページ要素が作り直されたときに求め直す。
+            var pictureSize = _element.PageDataSource.PictureInfo is null ? Size.Empty : _viewContentSize.GetPictureSize();
             LocalDebug.WriteLine($"LoadViewSourceAsync: {_element.Page}, PictureSize = {pictureSize:f0}");
             await _viewSource.LoadAsync(pictureSize, token);
         }
