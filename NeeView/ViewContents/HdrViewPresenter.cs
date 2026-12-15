@@ -29,13 +29,10 @@ namespace NeeView
     /// 子ウィンドウの表示、非表示、重なり順を変えると、DWM がその変化とスワップチェーンの絵を同じ更新にそろえられず、
     /// どの絵も映っていない更新（黒い画面）が挟まることがあるため。
     /// 次のページの画像の準備ができるまでは Present せず、前の絵をそのまま出しておく。
-    /// NEEVIEW_HDR_VIEW_PRESENTER=1（AppContext: NeeView.HdrViewPresenter）のときだけ使う。
     /// ログは HDRVIEW と HDRTEX で始まり、HDRPERF と同じ時計（t=）を使う。
     /// </summary>
     internal sealed class HdrViewPresenter : HwndHost
     {
-        public static readonly bool IsSwitchOn = HdrSwapChainHost.IsSwitchEnabled("NEEVIEW_HDR_VIEW_PRESENTER", "NeeView.HdrViewPresenter");
-
         // 描き直しの要求が止まってから、毎フレームの確認をやめるまでのフレーム数
         private const int IdleTicks = 8;
 
@@ -173,10 +170,8 @@ namespace NeeView
         /// </summary>
         public static bool IsPresenterModeActive =>
             Current is not null
-            && IsSwitchOn
             && Config.Current.Image.Standard.IsHdrDisplayEnabled
-            && TrueHdrPresentationProbe.Capability.IsReadyForSwapChainPath
-            && HdrSwapChainHost.EnableExperimentalShaderPath;
+            && TrueHdrPresentationProbe.Capability.IsReadyForSwapChainPath;
 
         /// <summary>
         /// 子ウィンドウが画像を描いて、表示エリアを覆っているか。
@@ -258,10 +253,10 @@ namespace NeeView
             }
 
             _parentHwnd = hwndParent.Handle;
-            _hwnd = HdrSwapChainHost.CreatePresenterChildWindow(_parentHwnd);
+            _hwnd = CreateChildWindow(_parentHwnd);
             PrepareParentWindow(_parentHwnd);
 
-            if (HdrSwapChainHost.TryAcquireSharedDevice(out var device, out var context))
+            if (HdrSharedDevice.TryAcquire(out var device, out var context))
             {
                 _device = device;
                 _context = context;
@@ -280,9 +275,9 @@ namespace NeeView
         private void PrepareParentWindow(IntPtr parentHwnd)
         {
             // 子ウィンドウを隠したときに、その下を WPF が描くようにする。
-            if (HdrSwapChainHost.IsParentClipChildrenDisabled)
+            if (IsParentClipChildrenDisabled)
             {
-                HdrSwapChainHost.DisableParentClipChildren(parentHwnd);
+                DisableParentClipChildren(parentHwnd);
             }
 
             // HDRの状態とSDRの白の明るさは、この子ウィンドウのいるモニターで調べる。
@@ -388,7 +383,10 @@ namespace NeeView
             StopRendering();
             DetachParentHook();
             ReleaseGraphics();
-            HdrSwapChainHost.DestroyPresenterChildWindow(hwnd.Handle);
+            if (hwnd.Handle != IntPtr.Zero)
+            {
+                DestroyWindow(hwnd.Handle);
+            }
             _hwnd = IntPtr.Zero;
         }
 
@@ -452,8 +450,161 @@ namespace NeeView
             {
                 _device = null;
                 _context = null;
-                HdrSwapChainHost.ReleaseSharedDeviceReference();
+                HdrSharedDevice.Release();
             }
+        }
+
+        // スワップチェーンを載せる子ウィンドウ。WPF の描画先（HwndSource）にはしない。
+        // HwndSource にすると WPF 自身の描画面が同じウィンドウに作られ、大きくズームしたときに
+        // 描画スレッドが失敗したり、黒い面が残ったりする原因になる。
+        private const string ChildWindowClassName = "NeeViewHdrViewPresenterWindow";
+
+        private const uint WS_CHILD = 0x40000000;
+        private const uint WS_VISIBLE = 0x10000000;
+        private const uint WS_DISABLED = 0x08000000;
+        private const uint WS_CLIPSIBLINGS = 0x04000000;
+        private const uint WS_EX_NOPARENTNOTIFY = 0x00000004;
+        private const uint WM_ERASEBKGND = 0x0014;
+        private const uint WM_MOUSEACTIVATE = 0x0021;
+        private const uint WM_NCHITTEST = 0x0084;
+        private const int HTTRANSPARENT = -1;
+        private const int MA_NOACTIVATE = 3;
+        private const int ERROR_CLASS_ALREADY_EXISTS = 1410;
+        private const int GWL_STYLE = -16;
+        private const long WS_CLIPCHILDREN = 0x02000000;
+
+        // 親ウィンドウの WS_CLIPCHILDREN を外し、子ウィンドウの下も WPF に毎回描かせる。
+        // 付いたままだと子ウィンドウの下は描き直されず、子ウィンドウを隠した瞬間に、
+        // 親ウィンドウの描画面に残った古い絵（前に表示した SDR 画像など）が見えてしまう。
+        // 外すと、ほかの子ウィンドウ（動画再生など）の上に WPF が描いてしまうおそれがあるので、
+        // 戻したいときは NEEVIEW_HDR_PARENT_KEEP_CLIPCHILDREN=1 で付けたままにできる。
+        // 一度外したら、HDR 表示をやめても元には戻さない。
+        private static readonly bool IsParentClipChildrenDisabled = !HdrSwitch.IsEnabled("NEEVIEW_HDR_PARENT_KEEP_CLIPCHILDREN", "NeeView.HdrParentKeepClipChildren");
+
+        private delegate IntPtr ChildWindowProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        // ネイティブ側から呼ばれる間、デリゲートが回収されないように static で持つ。
+        private static readonly ChildWindowProcDelegate _childWindowProc = ChildWindowProc;
+        private static readonly object _childWindowClassLock = new();
+        private static bool _isChildWindowClassRegistered;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WNDCLASSEX
+        {
+            public uint cbSize;
+            public uint style;
+            public IntPtr lpfnWndProc;
+            public int cbClsExtra;
+            public int cbWndExtra;
+            public IntPtr hInstance;
+            public IntPtr hIcon;
+            public IntPtr hCursor;
+            public IntPtr hbrBackground;
+            public string? lpszMenuName;
+            public string lpszClassName;
+            public IntPtr hIconSm;
+        }
+
+        [DllImport("user32.dll", EntryPoint = "RegisterClassExW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern ushort RegisterClassEx(ref WNDCLASSEX lpwcx);
+
+        [DllImport("user32.dll", EntryPoint = "CreateWindowExW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateWindowEx(uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle, int x, int y, int nWidth, int nHeight, IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool DestroyWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", EntryPoint = "DefWindowProcW")]
+        private static extern IntPtr DefWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleW", CharSet = CharSet.Unicode)]
+        private static extern IntPtr GetModuleHandle(string? lpModuleName);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+        private static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+        private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+        private static void EnsureChildWindowClass()
+        {
+            lock (_childWindowClassLock)
+            {
+                if (_isChildWindowClassRegistered)
+                {
+                    return;
+                }
+
+                var windowClass = new WNDCLASSEX()
+                {
+                    cbSize = (uint)Marshal.SizeOf<WNDCLASSEX>(),
+                    lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_childWindowProc),
+                    hInstance = GetModuleHandle(null),
+                    lpszClassName = ChildWindowClassName,
+                };
+
+                if (RegisterClassEx(ref windowClass) == 0)
+                {
+                    var error = Marshal.GetLastWin32Error();
+                    if (error != ERROR_CLASS_ALREADY_EXISTS)
+                    {
+                        throw new System.ComponentModel.Win32Exception(error);
+                    }
+                }
+
+                _isChildWindowClassRegistered = true;
+            }
+        }
+
+        private static IntPtr CreateChildWindow(IntPtr parentHwnd)
+        {
+            EnsureChildWindowClass();
+            var hwnd = CreateWindowEx(
+                WS_EX_NOPARENTNOTIFY,
+                ChildWindowClassName,
+                string.Empty,
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_DISABLED,
+                0, 0, 0, 0,
+                parentHwnd,
+                IntPtr.Zero,
+                GetModuleHandle(null),
+                IntPtr.Zero);
+            if (hwnd == IntPtr.Zero)
+            {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            }
+
+            return hwnd;
+        }
+
+        private static IntPtr ChildWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+        {
+            switch (msg)
+            {
+                case WM_NCHITTEST:
+                    // マウスの当たり判定を素通りさせ、下にある親ウィンドウに操作を渡す。
+                    return new IntPtr(HTTRANSPARENT);
+                case WM_MOUSEACTIVATE:
+                    return new IntPtr(MA_NOACTIVATE);
+                case WM_ERASEBKGND:
+                    // 背景はスワップチェーンが描くので、GDI での塗りつぶしはしない。
+                    return new IntPtr(1);
+            }
+
+            return DefWindowProc(hWnd, msg, wParam, lParam);
+        }
+
+        private static void DisableParentClipChildren(IntPtr parentHwnd)
+        {
+            var style = GetWindowLongPtr(parentHwnd, GWL_STYLE).ToInt64();
+            if ((style & WS_CLIPCHILDREN) == 0)
+            {
+                Write($"parent has no WS_CLIPCHILDREN parent=0x{parentHwnd.ToInt64():X}");
+                return;
+            }
+
+            SetWindowLongPtr(parentHwnd, GWL_STYLE, new IntPtr(style & ~WS_CLIPCHILDREN));
+            Write($"parent WS_CLIPCHILDREN removed parent=0x{parentHwnd.ToInt64():X}");
         }
 
         [DllImport("user32.dll")]
@@ -1313,9 +1464,9 @@ namespace NeeView
                 _paperWhiteNits = MathF.Max(profile.PaperWhiteNits, 80.0f);
                 _displayPeakNits = profile.PeakBrightnessNits;
                 var outputIsHdr = profile.IsAdvancedColorEnabled;
-                if (HdrSwapChainHost.TryGetOutputDescription(swapChain, out var outputDescription))
+                if (TryGetOutputDescription(swapChain, out var outputDescription))
                 {
-                    outputIsHdr = HdrSwapChainHost.IsHdrOutputColorSpace(outputDescription.ColorSpace);
+                    outputIsHdr = IsHdrOutputColorSpace(outputDescription.ColorSpace);
                     if (outputDescription.MaxLuminance > 0.0f)
                     {
                         _displayPeakNits = outputDescription.MaxLuminance;
@@ -1335,13 +1486,13 @@ namespace NeeView
                         swapChain3.SetColorSpace1(hdr10);
                         if (swapChain4 is not null)
                         {
-                            if (HdrSwapChainHost.IsHdr10MetadataSkipped)
+                            if (IsHdr10MetadataSkipped)
                             {
-                                HdrSwapChainHost.ClearHdrMetadata(swapChain4);
+                                ClearHdrMetadata(swapChain4);
                             }
                             else
                             {
-                                var metadata = HdrSwapChainHost.CreateHdr10Metadata(profile);
+                                var metadata = CreateHdr10Metadata(profile);
                                 swapChain4.SetHDRMetaData(HdrMetadataType.Hdr10, in metadata);
                             }
                         }
@@ -1354,7 +1505,7 @@ namespace NeeView
                 if ((swapChain3.CheckColorSpaceSupport(scrgb) & SwapChainColorSpaceSupportFlags.Present) != 0)
                 {
                     swapChain3.SetColorSpace1(scrgb);
-                    HdrSwapChainHost.ClearHdrMetadata(swapChain4);
+                    ClearHdrMetadata(swapChain4);
                     return outputIsHdr && format == Format.R16G16B16A16_Float ? OutputMode.ScRgb : OutputMode.Sdr;
                 }
             }
@@ -1364,6 +1515,96 @@ namespace NeeView
             }
 
             return OutputMode.Sdr;
+        }
+
+        // 調査用。スワップチェーンに HDR10 のメタデータを設定しない。
+        // メタデータを受け取ったモニターが明るさを調整し直していないかを確かめるのに使う。
+        private static readonly bool IsHdr10MetadataSkipped = HdrSwitch.IsEnabled("NEEVIEW_HDR_SKIP_HDR10_METADATA", "NeeView.HdrSkipHdr10Metadata");
+
+        private static bool IsHdrOutputColorSpace(ColorSpaceType colorSpace)
+        {
+            if (colorSpace == ColorSpaceType.RgbFullG10NoneP709)
+            {
+                return true;
+            }
+
+            var text = colorSpace.ToString();
+            return text.Contains("G2084", StringComparison.OrdinalIgnoreCase)
+                || text.Contains("G10", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// スワップチェーンの出力先のモニターの情報を読む。読めなければ false を返す。
+        /// </summary>
+        private static bool TryGetOutputDescription(IDXGISwapChain1 swapChain, out OutputDescription1 description)
+        {
+            description = default;
+
+            try
+            {
+                using var output = swapChain.GetContainingOutput();
+                if (output is null)
+                {
+                    return false;
+                }
+
+                using var output6 = output.QueryInterfaceOrNull<IDXGIOutput6>();
+                if (output6 is null)
+                {
+                    return false;
+                }
+
+                description = output6.Description1;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// スワップチェーンの HDR のメタデータを外す。
+        /// 外すときは大きさ 0 と null を渡す。HdrMetadataHdr10 の大きさを渡すと E_INVALIDARG で失敗する。
+        /// 失敗しても色空間の設定には影響しないので、ここで止める。
+        /// </summary>
+        private static void ClearHdrMetadata(IDXGISwapChain4? swapChain4)
+        {
+            if (swapChain4 is null)
+            {
+                return;
+            }
+
+            try
+            {
+                swapChain4.SetHDRMetaData(HdrMetadataType.None, 0, IntPtr.Zero);
+            }
+            catch (Exception ex)
+            {
+                Write($"clearing HDR metadata failed {ex.Message}");
+            }
+        }
+
+        private static HdrMetadataHdr10 CreateHdr10Metadata(HdrDisplayEnvironment.HdrDisplayProfile profile)
+        {
+            var metadata = new HdrMetadataHdr10();
+
+            // BT.2020 の原色と D65 の白色点。CIE 1931 の x,y を 50000 倍した値。
+            metadata.RedPrimary[0] = 35400;
+            metadata.RedPrimary[1] = 14600;
+            metadata.GreenPrimary[0] = 8500;
+            metadata.GreenPrimary[1] = 39850;
+            metadata.BluePrimary[0] = 6550;
+            metadata.BluePrimary[1] = 2300;
+            metadata.WhitePoint[0] = 15635;
+            metadata.WhitePoint[1] = 16450;
+
+            metadata.MaxMasteringLuminance = (uint)Math.Clamp((int)Math.Round(profile.PeakBrightnessNits), 400, 4000);
+            metadata.MinMasteringLuminance = 50; // 0.005nits（単位は 0.0001nits）
+            metadata.MaxContentLightLevel = (ushort)Math.Clamp((int)Math.Round(profile.PeakBrightnessNits), 400, ushort.MaxValue);
+            metadata.MaxFrameAverageLightLevel = (ushort)Math.Clamp((int)Math.Round(profile.PeakBrightnessNits * 0.5f), 200, ushort.MaxValue);
+
+            return metadata;
         }
 
         #endregion
@@ -2012,7 +2253,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
             try
             {
-                if (HdrSwapChainHost.TryGetUltraHdrPayload(bitmap, payloadKey, out var payload) && payload is not null)
+                if (UltraHdrPayloadStore.TryGet(bitmap, payloadKey, out var payload) && payload is not null)
                 {
                     var (baseTexture, baseView, baseBytes) = CreateEncodedTexture(device, source);
                     var gain = payload.GainMapBitmap;
@@ -2048,7 +2289,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 {
                     lutView?.Dispose();
                     lutTexture?.Dispose();
-                    var (halfData, rowPitch) = HdrSwapChainHost.CreateHalfBuffer(source);
+                    var (halfData, rowPitch) = CreateHalfBuffer(source);
                     var (texture, view) = CreateTexture(device, halfData, rowPitch, source.PixelWidth, source.PixelHeight, Format.R16G16B16A16_Float);
                     return new HdrViewTexture(texture, view, null, null, 0, null, source.PixelWidth, source.PixelHeight, (long)rowPitch * source.PixelHeight);
                 }
@@ -2090,9 +2331,61 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
         private static (ID3D11Texture2D Texture, ID3D11ShaderResourceView View, long Bytes) CreateBgra8Texture(ID3D11Device device, BitmapSource bitmap)
         {
-            var (data, rowPitch) = HdrSwapChainHost.CreateBgra8Buffer(bitmap);
+            var (data, rowPitch) = CreateBgra8Buffer(bitmap);
             var (texture, view) = CreateTexture(device, data, rowPitch, bitmap.PixelWidth, bitmap.PixelHeight, Format.B8G8R8A8_UNorm);
             return (texture, view, data.Length);
+        }
+
+        // これより多い要素の変換は、複数のスレッドに分ける
+        private const int ParallelConvertThreshold = 512 * 512 * 4;
+
+        /// <summary>
+        /// 32ビットのfloatの画素（scRGB）を、16ビットのfloatに変換する。
+        /// </summary>
+        private static (Half[] Data, uint RowPitch) CreateHalfBuffer(BitmapSource source)
+        {
+            var pixelCount = source.PixelWidth * source.PixelHeight;
+            var componentCount = pixelCount * 4;
+            var sourceData = System.Buffers.ArrayPool<float>.Shared.Rent(componentCount);
+            var halfData = new Half[componentCount];
+
+            try
+            {
+                source.CopyPixels(sourceData, source.PixelWidth * sizeof(float) * 4, 0);
+
+                if (componentCount >= ParallelConvertThreshold)
+                {
+                    Parallel.For(0, componentCount, i =>
+                    {
+                        halfData[i] = (Half)sourceData[i];
+                    });
+                }
+                else
+                {
+                    for (int i = 0; i < componentCount; i++)
+                    {
+                        halfData[i] = (Half)sourceData[i];
+                    }
+                }
+
+                var rowPitch = checked((uint)(source.PixelWidth * sizeof(ushort) * 4));
+                return (halfData, rowPitch);
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<float>.Shared.Return(sourceData, clearArray: false);
+            }
+        }
+
+        private static (byte[] Data, uint RowPitch) CreateBgra8Buffer(BitmapSource source)
+        {
+            var bitmap = source.Format == PixelFormats.Bgra32
+                ? source
+                : new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+            var rowPitch = checked((uint)(bitmap.PixelWidth * 4));
+            var buffer = new byte[checked((int)(rowPitch * (uint)bitmap.PixelHeight))];
+            bitmap.CopyPixels(buffer, (int)rowPitch, 0);
+            return (buffer, rowPitch);
         }
 
         private static (ID3D11Texture2D Texture, ID3D11ShaderResourceView View) CreateTexture<T>(ID3D11Device device, T[] data, uint rowPitch, int width, int height, Format format) where T : unmanaged

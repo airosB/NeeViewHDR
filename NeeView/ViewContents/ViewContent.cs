@@ -352,21 +352,8 @@ namespace NeeView
                         if (_strategy is ImageViewContentStrategy
                             && Content is FrameworkElement previousContent)
                         {
-                            if (ContainsHdrSwapChainContent(previousContent) && Config.Current.Image.Standard.IsHdrDisplayEnabled)
-                            {
-                                if (_context.ViewScrollContext.IsScrolling())
-                                {
-                                    Trace.WriteLine("HDRDBG: Keep current HDR frame while next source is loading (page-move active).");
-                                    return new ViewContentData(previousContent, ViewContentState.Loading);
-                                }
-
-                                Trace.WriteLine("HDRDBG: Release previous HDR frame at scroll-idle and show loading content.");
-                            }
-                            else
-                            {
-                                Trace.WriteLine("HDRDBG: Keep previous image frame while next source is loading.");
-                                return new ViewContentData(previousContent, ViewContentState.Loading);
-                            }
+                            Trace.WriteLine("HDRDBG: Keep previous image frame while next source is loading.");
+                            return new ViewContentData(previousContent, ViewContentState.Loading);
                         }
 
                         bool isBlackBackground = this.Page.Content is MediaPageContent;
@@ -420,42 +407,6 @@ namespace NeeView
                 (DummyViewContentStrategy, _) => true,
                 _ => false,
             };
-        }
-
-        private static bool ContainsHdrSwapChainContent(FrameworkElement root)
-        {
-            var stack = new System.Collections.Generic.Stack<DependencyObject>();
-            stack.Push(root);
-
-            while (stack.Count > 0)
-            {
-                var current = stack.Pop();
-                if (current is HdrSwapChainImageContentControl)
-                {
-                    return true;
-                }
-
-                int childCount;
-                try
-                {
-                    childCount = VisualTreeHelper.GetChildrenCount(current);
-                }
-                catch
-                {
-                    continue;
-                }
-
-                for (int i = 0; i < childCount; i++)
-                {
-                    var child = VisualTreeHelper.GetChild(current, i);
-                    if (child is not null)
-                    {
-                        stack.Push(child);
-                    }
-                }
-            }
-
-            return false;
         }
 
         private IViewContentStrategy CreateStrategy(object data)

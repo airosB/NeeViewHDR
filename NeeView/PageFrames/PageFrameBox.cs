@@ -666,11 +666,18 @@ namespace NeeView.PageFrames
 
                 case nameof(Context.ImageResizeFilterConfig):
                 case nameof(Context.ImageDotKeepConfig):
+                    using (_context.IgnoreScaleStretchTracking())
+                    {
+                        UpdateContainers(PageFrameDirtyLevel.Heavy, TransformMask.None, false, false);
+                    }
+                    break;
+
                 case nameof(Context.IsHdrDisplayEnabled):
                     using (_context.IgnoreScaleStretchTracking())
                     {
                         UpdateContainers(PageFrameDirtyLevel.Heavy, TransformMask.None, false, false);
                     }
+                    UpdateContainerVisibilityForHdr();
                     break;
 
 
@@ -1679,6 +1686,28 @@ namespace NeeView.PageFrames
             }
 
             LocalDebug.WriteLine($"{_pageFrameAlignment}");
+        }
+
+        /// <summary>
+        /// HDR 表示を切り替えたときに、コンテナの表示を切り替え先に合わせる。
+        /// </summary>
+        /// <remarks>
+        /// HDR 表示では、選択中のコンテナだけを表示する（KeepOnlyContainerVisible）。HDR 表示の子ウィンドウは、表示されているコンテナの中身をすべて描こうとするため。
+        /// HDR 表示がオフのあいだにページを移動すると、ほかのコンテナも表示に戻る（ResetFade）。
+        /// そのまま HDR 表示をオンにすると、画面の外のコンテナに残った SDR の中身が描けないので、次にページを移動するまで HDR の絵が出ない。
+        /// オフにするときは、フェードの設定でも選択中のコンテナをフェードインし直さないよう、ResetFade だけにする。
+        /// </remarks>
+        private void UpdateContainerVisibilityForHdr()
+        {
+            if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+            {
+                _containers.KeepOnlyContainerVisible(_selected.Node);
+                Trace.WriteLine("HDRDBG: Keep only selected container visible after HDR display was turned on.");
+            }
+            else
+            {
+                _containers.ResetFade();
+            }
         }
 
         /// <summary>

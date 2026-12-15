@@ -81,8 +81,8 @@ namespace NeeView
                 var capability = new TrueHdrPresentationCapability(true, supportsFloat16, supportsBgra8, supportsP3, supportsHdr10, detail);
 
                 // HDR 表示で使えるデバイスなら捨てずに引き継ぎ、あとで作り直す手間を省く。
-                // 引き継いだあとは HdrSwapChainHost が捨てるので、ここでは捨てない。
-                if (capability.IsReadyForSwapChainPath && context is not null && HdrSwapChainHost.TryAdoptDevice(device, context))
+                // 引き継いだあとは HdrSharedDevice が捨てるので、ここでは捨てない。
+                if (capability.IsReadyForSwapChainPath && context is not null && HdrSharedDevice.TryAdopt(device, context))
                 {
                     device = null;
                     context = null;

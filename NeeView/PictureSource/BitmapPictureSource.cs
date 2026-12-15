@@ -122,8 +122,8 @@ namespace NeeView
                     var payload = UltraHdrImageProcessor.TryCreateGpuPayload(decodeStream, bitmapSource, ArchiveEntry.EntryFullName);
                     if (payload is not null)
                     {
-                        var payloadKey = HdrSwapChainHost.CreateUltraHdrPayloadKey(ArchiveEntry.EntryFullName, bitmapSource.PixelWidth, bitmapSource.PixelHeight);
-                        HdrSwapChainHost.RegisterUltraHdrPayload(bitmapSource, payload, payloadKey);
+                        var payloadKey = UltraHdrPayloadStore.CreateKey(ArchiveEntry.EntryFullName, bitmapSource.PixelWidth, bitmapSource.PixelHeight);
+                        UltraHdrPayloadStore.Register(bitmapSource, payload, payloadKey);
                         Trace.WriteLine($"HDR: Registered GPU payload Entry={ArchiveEntry.EntryLastName}, GainMap={payload.GainMapBitmap.PixelWidth}x{payload.GainMapBitmap.PixelHeight}");
                     }
                     else
@@ -139,11 +139,6 @@ namespace NeeView
 
             // 色情報とBPP設定。
             PictureInfo?.SetPixelInfo(rawBitmap ?? bitmapSource);
-
-            if (bitmapSource.Format == PixelFormats.Rgba128Float)
-            {
-                HdrSwapChainHost.PrewarmSource(bitmapSource);
-            }
 
             return bitmapSource;
         }

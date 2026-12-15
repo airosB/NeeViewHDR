@@ -27,7 +27,7 @@ namespace NeeView
         private Window? _owner;
         private readonly DpiScaleProvider _dpiProvider = new();
         private readonly PageFrameBackground _background;
-        private readonly HdrViewPresenter? _hdrViewPresenter;
+        private readonly HdrViewPresenter _hdrViewPresenter;
         private bool _disposedValue;
         private readonly DisposableCollection _disposables = new();
         private SlideShowInput? _slideShowInput;
@@ -43,11 +43,8 @@ namespace NeeView
             this.MainViewPanel.Children.Insert(0, _background);
 
             // HDR 表示用の子ウィンドウ。表示エリア全体を覆い、ページ送りでは作り直さない。
-            if (HdrViewPresenter.IsSwitchOn)
-            {
-                _hdrViewPresenter = new HdrViewPresenter(this.SocketView, () => _background.Bg1Brush);
-                this.View.Children.Add(_hdrViewPresenter);
-            }
+            _hdrViewPresenter = new HdrViewPresenter(this.SocketView, () => _background.Bg1Brush);
+            this.View.Children.Add(_hdrViewPresenter);
 
             _commandMenu = new CommandMenuAdapter(this.CommandContextMenu);
 
@@ -84,7 +81,7 @@ namespace NeeView
                 {
                     _disposables.Dispose();
                     _slideShowInput?.Dispose();
-                    _hdrViewPresenter?.Dispose();
+                    _hdrViewPresenter.Dispose();
                 }
                 _disposedValue = true;
             }

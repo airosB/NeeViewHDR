@@ -3,6 +3,9 @@
 ## この文書の目的
 この文書は、別セッションのエージェントが [HANDOVER.md](HANDOVER.md) とセットで受け取り、追加ヒアリングなしで実装と検証を開始するための初期条件をまとめる。
 
+## 2026-12-15 追記
+- 旧方式（`HdrSwapChainHost`、`HdrSwapChainImageContentControl`、`ImageViewContentStrategy` の切り替えの重ね合わせ）は削除した。この文書の 2026-12-14 追記より下の内容は、どれも削除した旧方式のもので、ファイルへのリンクや行番号、デバッグスイッチ（`NEEVIEW_HDR_DISABLE_SHADER_PATH`、`NEEVIEW_HDR_DEBUG_FRONT_GREEN`、`NEEVIEW_HDR_DEBUG_OVERLAY`、`NEEVIEW_HDR_FRAME_DIAGNOSTICS`）はもう無い。旧方式の経緯を調べるときは、コミット `aa6bfe2fa` 以前を見る。
+
 ## 2026-12-14 追記
 - 最新の状態と次の作業は、[HANDOVER.md](HANDOVER.md) のいちばん上の「次のエージェントへの指示（2026-12-14、コピー用）」を正とする。
 - 表示の方式を、ページごとの子ウィンドウ（旧方式）から、表示エリア全体を覆う 1 つの子ウィンドウ（`HdrViewPresenter`、新方式）に置き換えている途中。この文書の以下の内容（`HDRHOLD` を維持する、など）は旧方式のもので、新方式には当てはまらない。

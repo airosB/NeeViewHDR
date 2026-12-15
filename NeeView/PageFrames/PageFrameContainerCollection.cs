@@ -605,6 +605,14 @@ namespace NeeView.PageFrames
             {
                 container.DirtyLevel = level;
             }
+
+            // 使い回し用に取っておいたコンテナにも付ける。
+            // 付けないと、同じページに使い回されたときに中身を作り直さず、古い設定で作った中身が読み込み済みのまま残る
+            // （HDR 表示をオフのあいだに作った SDR の中身が、オンにしたあとに出るなど）。
+            foreach (var container in _recycledContainers)
+            {
+                container.DirtyLevel = level;
+            }
         }
 
         public void UpdateContainer(LinkedListNode<PageFrameContainer> node)

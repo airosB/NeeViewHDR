@@ -80,7 +80,7 @@ namespace NeeView
                 if (_picture.ImageSource is System.Windows.Media.Imaging.BitmapSource bitmap)
                 {
                     var entry = _pictureSource.ArchiveEntry;
-                    var payloadKey = HdrSwapChainHost.CreateUltraHdrPayloadKey(entry.EntryFullName, bitmap.PixelWidth, bitmap.PixelHeight);
+                    var payloadKey = UltraHdrPayloadStore.CreateKey(entry.EntryFullName, bitmap.PixelWidth, bitmap.PixelHeight);
                     HdrViewPresenter.RequestPrefetch(bitmap, payloadKey, entry.EntryLastName);
                 }
 

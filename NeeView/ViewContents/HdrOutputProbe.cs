@@ -29,7 +29,7 @@ namespace NeeView
         // scRGB の 1.0 に当たる明るさ
         private const double ScRgbUnitNits = 80.0;
 
-        public static readonly bool IsEnabled = IsSwitchEnabled("NEEVIEW_HDR_OUTPUT_PROBE", "NeeView.HdrOutputProbe");
+        public static readonly bool IsEnabled = HdrSwitch.IsEnabled("NEEVIEW_HDR_OUTPUT_PROBE", "NeeView.HdrOutputProbe");
 
         private static int _started;
         private static IntPtr _parentHwnd;
@@ -402,18 +402,6 @@ namespace NeeView
         private static void Write(string message)
         {
             HdrPerfLog.WriteTagged("HDROUT", message);
-        }
-
-        private static bool IsSwitchEnabled(string environmentVariable, string appContextSwitch)
-        {
-            var env = System.Environment.GetEnvironmentVariable(environmentVariable);
-            if (string.Equals(env, "1", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(env, "true", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            return AppContext.TryGetSwitch(appContextSwitch, out var enabled) && enabled;
         }
 
         [StructLayout(LayoutKind.Sequential)]

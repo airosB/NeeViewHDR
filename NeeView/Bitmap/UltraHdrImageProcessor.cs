@@ -23,8 +23,8 @@ namespace NeeView
         /// GPUでゲインマップを合成するための値。
         /// </summary>
         /// <remarks>
-        /// 先頭の5つのdoubleは旧方式（HdrSwapChainHost）向けで、赤のチャンネルの値になる。
-        /// 新方式（HdrViewPresenter）は、チャンネルごとの値（...Rgb）とHDRCapacityMin / Maxを使う。
+        /// 先頭の5つのdoubleは赤のチャンネルの値で、チャンネルごとの値（...Rgb）を省略したときの初期値になる。
+        /// 表示（HdrViewPresenter）は、チャンネルごとの値（...Rgb）とHDRCapacityMin / Maxを使う。
         /// </remarks>
         internal sealed record UltraHdrGpuPayload(double GainMapMin, double GainMapMax, double Gamma, double OffsetSdr, double OffsetHdr, BitmapSource GainMapBitmap)
         {
@@ -768,7 +768,7 @@ namespace NeeView
 
             var dstFloats = new float[width * height * 4];
 
-            // 旧方式のCPUの合成。チャンネルごとの値には対応せず、赤のチャンネルの値で3チャンネルとも合成する。
+            // CPUの合成。チャンネルごとの値には対応せず、赤のチャンネルの値で3チャンネルとも合成する。
             var gainMin = metadata.GainMapMin.X;
             var gainMax = metadata.GainMapMax.X;
             var gainRange = gainMax - gainMin;

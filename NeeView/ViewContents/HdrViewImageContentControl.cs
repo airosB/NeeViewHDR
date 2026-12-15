@@ -33,7 +33,7 @@ namespace NeeView
             _bitmap = image;
             PayloadKey = payloadKey;
             PageName = pageName;
-            SourceRect = HdrSwapChainHost.NormalizeSourceRect(CreateSourceRect(image, _viewbox), image.PixelWidth, image.PixelHeight);
+            SourceRect = NormalizeSourceRect(CreateSourceRect(image, _viewbox), image.PixelWidth, image.PixelHeight);
             HasAlpha = image.HasAlpha() == true;
 
             // 先読みで作り始めていなければ、ここで作り始める。
@@ -376,6 +376,35 @@ namespace NeeView
             }
 
             return new Int32Rect(pixelX, pixelY, pixelWidth, pixelHeight);
+        }
+
+        /// <summary>
+        /// 範囲を画像の中に収める。画像全体と同じになったときは null を返す。
+        /// </summary>
+        private static Int32Rect? NormalizeSourceRect(Int32Rect? rect, int bitmapWidth, int bitmapHeight)
+        {
+            if (!rect.HasValue)
+            {
+                return null;
+            }
+
+            var value = rect.Value;
+            if (value.Width <= 0 || value.Height <= 0)
+            {
+                return null;
+            }
+
+            var x = Math.Clamp(value.X, 0, bitmapWidth - 1);
+            var y = Math.Clamp(value.Y, 0, bitmapHeight - 1);
+            var width = Math.Clamp(value.Width, 1, bitmapWidth - x);
+            var height = Math.Clamp(value.Height, 1, bitmapHeight - y);
+
+            if (x == 0 && y == 0 && width == bitmapWidth && height == bitmapHeight)
+            {
+                return null;
+            }
+
+            return new Int32Rect(x, y, width, height);
         }
     }
 

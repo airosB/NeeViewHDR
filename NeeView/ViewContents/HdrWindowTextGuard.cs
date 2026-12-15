@@ -18,7 +18,7 @@ namespace NeeView
     /// </summary>
     internal static class HdrWindowTextGuard
     {
-        private static readonly bool IsDisabled = HdrSwapChainHost.IsSwitchEnabled("NEEVIEW_HDR_KEEP_CHROME_SETTEXT", "NeeView.HdrKeepChromeSetText");
+        private static readonly bool IsDisabled = HdrSwitch.IsEnabled("NEEVIEW_HDR_KEEP_CHROME_SETTEXT", "NeeView.HdrKeepChromeSetText");
 
         private const int WM_SETTEXT = 0x000C;
         private const int WM_SETICON = 0x0080;

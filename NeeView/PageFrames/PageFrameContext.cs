@@ -214,11 +214,11 @@ namespace NeeView.PageFrames
             // オフにしたときは、持ち続けていたデバイスを捨てる。
             if (_config.Image.Standard.IsHdrDisplayEnabled)
             {
-                HdrSwapChainHost.Prewarm();
+                HdrSharedDevice.Prewarm();
             }
             else
             {
-                HdrSwapChainHost.ReleaseRetainedDeviceIfUnused();
+                HdrSharedDevice.ReleaseRetainedIfUnused();
             }
         }
 

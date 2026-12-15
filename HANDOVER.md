@@ -1,20 +1,22 @@
 # HANDOVER
 
-## 次のエージェントへの指示（2026-12-14、コピー用）
+## 次のエージェントへの指示（2026-12-15、コピー用）
 
 以下をそのまま次のエージェントに渡す。
 
 1. 最初に読む
+   - この HANDOVER の「作業中（2026-12-15）: HDR 表示をオンにしても HDR の絵が出ない不具合」の節（下の 4. の 8 番目）。
+   - この HANDOVER の「作業中（2026-12-15）: 新方式を標準にして、旧方式を削除する」の節（下の 4. の 6 番目と 7 番目）。
    - この HANDOVER の「作業中（2026-12-15）: 表示エリアの別ウィンドウ化への対応」の節（下の 4. の 1 番目）。
    - この HANDOVER の「作業中（2026-12-14）: 広色域とゲインマップの読み方の修正」の節（下の 4. より先に依頼者の指示で行った作業）。
    - この HANDOVER の「作業中（2026-12-12）」の節の全体（経緯、実装、実機確認、タイトルの変更への対策、テクスチャの先読み、未対応）。
    - 背景として、「調査中（2026-12-07）」の節の「画面に送られた絵の記録」と「3 回目の実機確認」。黒が出た仕組みの調べ方と結論が書いてある。
-   - それより下の節（2026-12-07 以前）は旧方式の経緯。旧方式に手を入れるとき以外は読まなくてよい。
+   - それより下の節（2026-12-07 以前）は、削除した旧方式（ページごとの子ウィンドウ `HdrSwapChainHost`）の経緯。黒が出た仕組みを調べ直すとき以外は読まなくてよい。旧方式のコードはコミット `aa6bfe2fa` 以前にある。
 2. 現在の状態
-   - 新方式（表示エリア全体を覆う 1 つの子ウィンドウ `HdrViewPresenter`）は、`NEEVIEW_HDR_VIEW_PRESENTER=1` のときだけ有効。標準はまだ旧方式（ページごとの `HdrSwapChainHost`）。
-   - `HdrWindowTextGuard` は、HDR 表示がオンなら新旧どちらの方式でも有効。
+   - HDR 表示は、表示エリア全体を覆う 1 つの子ウィンドウ `HdrViewPresenter` だけで描く。旧方式（ページごとの `HdrSwapChainHost`）は 2026-12-15 に削除した（実機確認済み）。方式を選ぶスイッチは無い。
+   - `HdrWindowTextGuard` は、HDR 表示がオンなら有効。
    - 実機で確認済み: ページ送りの黒と暗転の解消、先読みによるページ移動から Present まで 3〜7ms。
-   - 2026-12-14 までの変更はコミット `a5b0d4974` までに入っている。2026-12-15 の「表示エリアの別ウィンドウ化への対応」は未コミット。コミットは依頼者が行うので、エージェントはコミットしない。
+   - 2026-12-15 の「表示エリアの別ウィンドウ化への対応」まではコミット `aa6bfe2fa` までに入っている。「新方式を標準にして、旧方式を削除する」と「HDR 表示をオンにしても HDR の絵が出ない不具合」は未コミット。コミットは依頼者が行うので、エージェントはコミットしない。git のインデックスも触らない。
 3. 守ること
    - ページ送りで、子ウィンドウの表示・非表示、重なり順、位置を変えない。画面の切り替えは、同じスワップチェーンへの Present 1 回で行う。
    - 次のページのテクスチャがそろうまで Present しない（前の絵を出したままにする）。準備のできていない絵や、SDR を先に出してから HDR にする表示はしない。watchdog などで表示を強制しない。
@@ -30,14 +32,15 @@
    3. 背景。市松模様、カスタム（画像）の背景、透過画像の下のページの背景（`PageBackgroundSource`）。いまは単色以外は黒で代わりに塗っている。
    4. SDR の白の明るさ。2026-12-14 に対応済み（Windows の「SDR コンテンツの明るさ」に合わせる。実機確認済み）。起動中に Windows の設定を変えたときの追従は、2. と一緒に扱う。
    5. パノラマ表示（複数のコンテナが同時に見える）の確認。
-   6. 新方式を標準にする。スイッチを反転し、旧方式に戻すスイッチ（たとえば `NEEVIEW_HDR_LEGACY_HOST=1`）を用意する。
-   7. 依頼者の確認後、旧方式を削除する。対象は `HdrSwapChainHost` の子ウィンドウまわり（`HDRHOLD`、`HDRTRACE`、破棄の後回しなど）、`HdrSwapChainImageContentControl`、`ImageViewContentStrategy` の切り替えの重ね合わせと `HDRGEN`、`ViewContent.ContainsHdrSwapChainContent`、`PageFrameContainer` の HDR の分岐。共有のデバイス、payload の管理、色空間の関数など新方式が使っているものは、新しいクラスに移してから消す。
+   6. 新方式を標準にする。2026-12-15 に対応済み（実機確認済み）。
+   7. 旧方式を削除する。2026-12-15 に対応済み（実機確認済み）。`PageFrameBox`、`PageFrameContainer`、`PageFrameContext` の HDR 表示中の分岐は残した。下の「作業中（2026-12-15）: 新方式を標準にして、旧方式を削除する」の節。
+   8. HDR 表示をオフにしてページを移動したあとオンにすると、ページを移動するまで HDR の絵が出ない不具合。2026-12-15 に対応済み（実機確認済み）。下の「作業中（2026-12-15）: HDR 表示をオンにしても HDR の絵が出ない不具合」の節。
+   9. 片付けの残り。呼ばれていない CPU の合成（`UltraHdrImageProcessor.TryCreateHdrBitmap` と、それだけが使うキャッシュや表）、`tools/HdrDiag/Extract-HdrTimeline.ps1` の旧方式のタグ（`HDRGEN`、`HDRHOLD`、`HDRTRACE`、`useTrueHdrSwapChain=`）、`PageFrameContainer` などの HDR の分岐のうち新方式で要らないもの（外すなら 1 つずつ実機で確かめる）。
 5. ビルド
    - WSL から `dotnet.exe build NeeView/NeeView.csproj -c Debug -p:Platform=x64 -p:BuildProjectReferences=false -nologo -v minimal`。
 6. 実機確認
    - 手元では HDR の画面を見られないので、確認は依頼者に頼む。起動の仕方（実行ファイルのフォルダーで PowerShell から）:
      ```powershell
-     $env:NEEVIEW_HDR_VIEW_PRESENTER = "1"
      $env:NEEVIEW_HDR_OUTPUT_PROBE = "1"
      .\NeeViewHDR.exe
      ```
@@ -49,6 +52,69 @@
    - `HDRTEX: upload source=prefetch|demand ...`、`evict reason=...`。
    - `HDRWIN: settext handled`。ページ送りのあいだに `visible-removed` が出たら、タイトルの対策が効いていない。
    - `tools/HdrDiag/Extract-HdrTimeline.ps1` で上のタグの行を抜き出せる。
+
+## 作業中（2026-12-15）: HDR 表示をオンにしても HDR の絵が出ない不具合（実機確認済み）
+
+### 症状
+- 依頼者の報告: HDR 表示をオフにしてページをたくさん移動したあと、オンにしても、待っても HDR の絵にならない（以前からある）。
+- 旧方式の削除の確認のログ（16:35 の起動）で、HDR 表示をオンにした 4 回のうち 3 回（t=20166、27057、65761）は、`HDRVIEW: mode hidden reason=nonpresentable(BrushImageContentControl)` のまま、ページを移動するまで（2〜3.4 秒）子ウィンドウが出なかった。オフのあいだにページを移動しなかった 1 回（t=23414）は、0.5 秒で出た。
+- 別の形: t=47016 に、オフのあいだに読み込んだページ（21）へ移ると、そのページの中身が SDR のまま読み込み済みとして扱われ、子ウィンドウが隠れて WPF の SDR の絵が約 170ms 出た（t=47257 に HDR に戻った）。
+
+### 原因
+1. HDR 表示では、選択中以外のコンテナを `KeepOnlyContainerVisible` で隠す。オフのあいだにページを移動すると、`UpdateFrameOpacity` が `ResetFade` で全部のコンテナを表示に戻す。オンにしたときの `PageFrameBox` の処理（`UpdateContainers(Heavy, ..., resetLayout: false)`）は `UpdateFrameOpacity` を通らないので、画面の外のコンテナも表示されたまま残る。子ウィンドウは表示されているコンテナの中身をすべて集める（`CollectScene` は `IsVisible` しか見ない）ので、画面の外のコンテナに残った SDR の中身（`BrushImageContentControl`）で隠れたままになる。次のページの移動で `KeepOnlyContainerVisible` が呼ばれるまで戻らない。
+2. `PageFrameContainerCollection.SetDirty` は並んでいるコンテナにしか作り直しの印を付けず、使い回し用に取っておいたコンテナ（`_recycledContainers`、2026-11-28 の `c8e280e05` で追加）には付けない。同じページに使い回されると、`PageFrameContent.SetSource` が作り直し不要として抜け、オフのあいだに作った SDR の中身が読み込み済みのまま残る。ページの移動も読み込みを待たない。
+
+### 変更
+- `PageFrameBox`: HDR 表示を切り替えたとき、`UpdateContainers` のあとにコンテナの表示を合わせる（`UpdateContainerVisibilityForHdr`）。オンなら `KeepOnlyContainerVisible`、オフなら `ResetFade`（フェードの設定でも、選択中のコンテナをフェードインし直さないため）。ログ: `HDRDBG: Keep only selected container visible after HDR display was turned on.`
+- `PageFrameContainerCollection.SetDirty`: 使い回し用のコンテナにも同じ印を付ける。使い回されたときに作り直され、読み込みが終わるまでは読み込み中になる。ログ: `HDRDBG: PageFrameContainerFactory.Update reuse content ... dirty=Heavy`（前は `dirty=Moderate`）。
+
+### 確認してほしいこと
+- HDR 表示をオフにしてページを何枚か移動し、オンにする。ページを移動しなくても、読み込みが終わったら HDR の絵になること。ログでは、オンにしたあと `mode visible` が出るまでにページの移動（`HDRPERF: ... move next=`）が無いこと。
+- そのあと、オフのあいだに表示したページへ移る。SDR の絵が一瞬出ないこと。ログでは、移動のあとに `mode hidden reason=nonpresentable` が出ないこと。
+- HDR 表示をオフにしたときに、表示が乱れないこと（とくにページの切り替えの設定がフェードのとき）。
+
+### 実機確認（2026-12-15、18:00 の起動）
+- 依頼者の評価: 上の 3 つとも問題なし。
+- ログ: オフのあいだにページを読み込んだあと（2〜18 回）HDR 表示をオンにした 3 回とも、`Keep only selected container visible after HDR display was turned on.` が出て、ページを移動せずに 470〜540ms で `mode visible` になった。`mode hidden reason=nonpresentable` は 0 回。使い回しのコンテナが `dirty=Heavy` で作り直された回は 15 回。
+
+## 作業中（2026-12-15）: 新方式を標準にして、旧方式を削除する（削除は実機確認済み）
+
+### 経緯
+- 依頼者の決定で、次の作業の 6 番目（新方式を標準にする）を、2.、3.、5. より先に行った。2. の HDR でないモニターでの扱いは、あとで決める。
+- 6. のあと、依頼者の決定で 7. の旧方式の削除も続けて行った。
+
+### 新方式を標準にする（実機確認済み）
+- `HdrViewPresenter.IsSwitchOn` を `IsPresenterSelected` にし、`NEEVIEW_HDR_LEGACY_HOST=1`（AppContext: `NeeView.HdrLegacyHost`）が付いていなければ true にした。使っているのは `MainView` のコンストラクター（子ウィンドウを置くか）と `IsPresenterModeActive` の 2 か所だけで、ほかの分岐は変えていない。
+- 前のスイッチ `NEEVIEW_HDR_VIEW_PRESENTER` は読まなくなった。付けたままでも害は無い。
+- 旧方式のときは起動時に `HDRVIEW: legacy host selected by NEEVIEW_HDR_LEGACY_HOST` を出す。新方式のときは今までどおり `HDRVIEW: window build` が出る。
+
+- 依頼者の確認: スイッチ無しで新方式、`NEEVIEW_HDR_LEGACY_HOST=1` で旧方式（ログに `legacy host selected` と `HdrSwapChainImageContentControl`）になった。
+- `NEEVIEW_HDR_LEGACY_HOST` は、このあとの旧方式の削除で一緒に消した。
+
+### 旧方式の削除（実機未確認）
+- 削除したファイル: `HdrSwapChainHost.cs`、`HdrSwapChainImageContentControl.cs`。
+- 新方式が借りていたものの移し先:
+  - 共有の D3D11 デバイス（借りる、返す、前倒しの準備、起動時の確認からの引き継ぎ、持ち続けたデバイスを捨てる）は `HdrSharedDevice`（`NeeView/ViewContents/HdrSharedDevice.cs`、新規）。前倒しの準備（`Prewarm`）では、旧方式のシェーダーのコンパイルをやめ、デバイスだけ作る。新方式のシェーダーは今までどおり子ウィンドウを作るとき（`BuildWindowCore`）にコンパイルする。ログ: `HDRPERF: prewarm device=`（前は `device= shader= total=`）。
+  - Ultra HDR の payload の登録と取り出し、キー作りは `UltraHdrPayloadStore`（`NeeView/Bitmap/UltraHdrPayloadStore.cs`、新規）。
+  - スイッチの読み取りは `HdrSwitch.IsEnabled`（`NeeView/ViewContents/HdrSwitch.cs`、新規）。`HdrOutputProbe` の同じ関数もこれに置き換えた。
+  - 子ウィンドウのウィンドウクラスと作成（クラス名は `NeeViewHdrViewPresenterWindow` に変えた）、親の `WS_CLIPCHILDREN` を外す処理、色空間の関数（`IsHdrOutputColorSpace`、`TryGetOutputDescription`、`ClearHdrMetadata`、`CreateHdr10Metadata`）、画素の変換（`CreateHalfBuffer`、`CreateBgra8Buffer`）は `HdrViewPresenter.cs` の中へ。`NormalizeSourceRect` は `HdrViewImageContentControl` の中へ。
+- `ImageViewContentStrategy`: 旧方式の判定（`ShouldUseTrueHdrSwapChain` など）、切り替えの重ね合わせ（`HDRGEN`）、`NEEVIEW_HDR_DEBUG_FRONT_GREEN` を削除。HDR 表示で新方式の条件（`IsPresenterModeActive`）がそろえば `HdrViewImageContentControl`、そろわなければ WPF の表示（`BrushImageContentControl`）。前の中身を新しい中身に置き換えてから捨てる（`BeginInvoke`）のは残した。
+- `ViewContent`: `ContainsHdrSwapChainContent` を削除。読み込み中は、今までの新方式と同じく前の画像を出したままにする。
+- `BitmapPictureSource`: float の画像の先読み（`PrewarmSource`。旧方式だけが使っていた）を削除。
+- 消したスイッチ: `NEEVIEW_HDR_LEGACY_HOST`、`NEEVIEW_HDR_DISABLE_SHADER_PATH`（シェーダーが無いと新方式は描けないので、`IsPresenterModeActive` の条件からも外した）、`NEEVIEW_HDR_DEBUG_FRONT_GREEN`、`NEEVIEW_HDR_DEBUG_OVERLAY`、`NEEVIEW_HDR_FRAME_DIAGNOSTICS`。残したスイッチ: `NEEVIEW_HDR_OUTPUT_PROBE`、`NEEVIEW_HDR_SKIP_HDR10_METADATA`、`NEEVIEW_HDR_PARENT_KEEP_CLIPCHILDREN`、`NEEVIEW_HDR_KEEP_CHROME_SETTEXT`。
+- ログ: 親の `WS_CLIPCHILDREN` を外したログが `HDRHOLD: parent WS_CLIPCHILDREN removed` から `HDRVIEW: parent WS_CLIPCHILDREN removed` に変わった。`HDRHOLD`、`HDRTRACE`、`HDRGEN`、`HDRVIS` は出なくなる。
+- 残したもの: `PageFrameBox`、`PageFrameContainer`、`PageFrameContext` の HDR 表示中の分岐（フェードをやめてすぐ切り替える、選択中以外のコンテナを隠す `KeepOnlyContainerVisible`、読み込みが終わるまでページを移動しない `IsReadyToPageMove`、スクロールでの切り替え）。新方式もこの前提の上で確かめてきたため。旧方式のためだけのものがあるかは確かめていない。
+### 旧方式の削除の実機確認（2026-12-15、16:35 の起動）
+- 依頼者の評価: 挙動は問題なし。
+- ログ: `window build ... device=True pipeline=True`、`prewarm device=` がオンのたびに出た。`HDRVIEW: parent WS_CLIPCHILDREN removed` は別ウィンドウの親でも出た。`HDRTEX: upload` 116 回はすべて `gain=3`、`upload-failed` は 0 回。旧方式のタグと `HdrSwapChain` は 0 回、例外も 0 回。
+- `HDRWIN: visible-removed` は 57 回出たが、HDR 表示がオンのあいだは 0 回（起動中の 2 回と、オフのあいだの 55 回）。`HdrWindowTextGuard` はオンのときだけ動くので想定どおり。
+- このログから、上の「HDR 表示をオンにしても HDR の絵が出ない不具合」を見つけた（以前からある不具合で、旧方式の削除とは関係ない）。
+
+- 作業の途中で、削除した 2 つのファイルが git のインデックスに削除として載った（`git rm --cached` を使ったため）。元に戻す操作は依頼者に任せた。
+
+### 確認してほしいこと（旧方式の削除）
+- 今までの新方式と同じに動くこと。とくに、起動して最初の画像、ページ送り、HDR 表示のオフとオン、Ultra HDR と広色域の画像、表示エリアの別ウィンドウ化。
+- ログ: `HDRVIEW: window build ... device=True pipeline=True`、`HDRPERF: prewarm device=`、`HDRVIEW: parent WS_CLIPCHILDREN removed`、`HDRTEX: upload ... gain=1|3`（Ultra HDR の payload が見つかっていること）。
 
 ## 作業中（2026-12-15）: 表示エリアの別ウィンドウ化への対応（新方式のみ、実機確認済み）
 
@@ -185,7 +251,7 @@
 - 計画: `~/.claude/plans/elegant-swimming-wind.md`（段階 0〜7）。段階 0（共有部分の移動）は、旧方式と比べられるよう後回しにした。旧方式を消す段階 7 で移す。
 
 ### 今回の実装（段階 1〜2 と、段階 3 の最小限）
-- スイッチ `NEEVIEW_HDR_VIEW_PRESENTER=1`（AppContext: `NeeView.HdrViewPresenter`）のときだけ新方式。付けなければ旧方式のまま。
+- スイッチ `NEEVIEW_HDR_VIEW_PRESENTER=1`（AppContext: `NeeView.HdrViewPresenter`）のときだけ新方式。付けなければ旧方式のまま。（2026-12-15 に新方式を標準にし、旧方式を削除した。このスイッチはもう無い。）
 - `HdrViewPresenter`（`NeeView/ViewContents/HdrViewPresenter.cs`）: `MainView` の `View` グリッドに 1 つだけ置く HwndHost。子ウィンドウ、スワップチェーン（FlipDiscard、HDR10 の R10G10B10A2、だめなら FP16 の scRGB）、シェーダー、テクスチャの置き場所（`HdrViewTextureCache`。2026-12-14 の先読みで最大 10 枚、768MB に変更）を持つ。
   - 描き直しの要求（表示エリアのレイアウト、祖先の RenderTransform の変化、設定の変更など）を受けると、`CompositionTarget.Rendering` で、変化が止まるまで毎フレーム確かめる。
   - `SocketView` の下の表示中の `ViewContent` を集め、次のように決める。
