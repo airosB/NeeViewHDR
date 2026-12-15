@@ -71,7 +71,7 @@
 
             <Grid x:Name="LeftSidePanel" Grid.Column="0" Visibility="{Binding VM.Left.SideBarVisibility}" KeyboardNavigation.TabNavigation="Local"
                   KeyboardNavigation.TabIndex="1">
-                <Grid x:Name="LeftIconGrid" Visibility="{Binding ElementName=LeftPanelContent, Path=Visibility}" Background="Transparent" AllowDrop="True"
+                <Grid x:Name="LeftIconGrid" Visibility="{Binding ElementName=LeftPanelContent, Path=Visibility}" Background="Transparent" AllowDrop="True" local:HdrViewOverlay.IsEnabled="True"
                         MouseLeftButtonDown="LeftIconGrid_MouseLeftButtonDown" MouseLeftButtonUp="LeftIconGrid_MouseLeftButtonUp">
                     <b:Interaction.Behaviors>
                         <nw:DragAcceptBehavior Description="{Binding VM.Left.Description}" />
@@ -87,7 +87,7 @@
 
             <Grid x:Name="RightSidePanel" Grid.Column="2" Visibility="{Binding VM.Right.SideBarVisibility}" KeyboardNavigation.TabNavigation="Local"
                   KeyboardNavigation.TabIndex="6">
-                <Grid x:Name="RightIconGrid" Visibility="{Binding ElementName=RightPanelContent, Path=Visibility}" Background="Transparent" AllowDrop="True"
+                <Grid x:Name="RightIconGrid" Visibility="{Binding ElementName=RightPanelContent, Path=Visibility}" Background="Transparent" AllowDrop="True" local:HdrViewOverlay.IsEnabled="True"
                         MouseLeftButtonDown="RightIconGrid_MouseLeftButtonDown" MouseLeftButtonUp="RightIconGrid_MouseLeftButtonUp">
                     <b:Interaction.Behaviors>
                         <nw:DragAcceptBehavior Description="{Binding VM.Right.Description}" />
@@ -113,7 +113,7 @@
                                       Width="{Binding RelativeSource={RelativeSource AncestorType=local:SidePanelFrameView}, Path=RightColumnWidth, Mode=TwoWay}"/>
                 </Grid.ColumnDefinitions>
 
-                <Grid x:Name="LeftPanel" Grid.Column="0" UseLayoutRounding="True"  Visibility="{Binding VM.Left.PanelVisibility}"
+                <Grid x:Name="LeftPanel" Grid.Column="0" UseLayoutRounding="True"  Visibility="{Binding VM.Left.PanelVisibility}" local:HdrViewOverlay.IsEnabled="True"
                       KeyboardNavigation.TabNavigation="Local" KeyboardNavigation.TabIndex="2">
                     <Border Style="{StaticResource PanelBorderStyle}" BorderThickness="0,0,1,0" Opacity="{Binding VM.LeftPanelOpacity}" />
                     <Border x:Name="LeftPanelContent" Background="Transparent" Margin="0,0,1,0">
@@ -137,7 +137,7 @@
                     </Border>
                 </Grid>
 
-                <Grid x:Name="RightPanel" Grid.Column="2" UseLayoutRounding="True" Visibility="{Binding VM.Right.PanelVisibility}"
+                <Grid x:Name="RightPanel" Grid.Column="2" UseLayoutRounding="True" Visibility="{Binding VM.Right.PanelVisibility}" local:HdrViewOverlay.IsEnabled="True"
                       KeyboardNavigation.TabNavigation="Local" KeyboardNavigation.TabIndex="5">
                     <Border Style="{StaticResource PanelBorderStyle}" BorderThickness="1,0,0,0" Opacity="{Binding VM.RightPanelOpacity}"/>
                     <Border x:Name="RightPanelContent" Background="Transparent" Margin="1,0,0,0">

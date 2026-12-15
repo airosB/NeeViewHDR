@@ -29,7 +29,8 @@
             <Border Grid.Row="1" Grid.Column="0" Style="{StaticResource MaskStyle}"/>
             <Border Grid.Row="1" Grid.Column="1" Style="{StaticResource MaskStyle}"/>
         </Grid>
-        <Border Background="{DynamicResource Toast.Background}" BorderBrush="{DynamicResource Toast.Border}" BorderThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center" Width="400" MinHeight="100">
+        <Border Background="{DynamicResource Toast.Background}" BorderBrush="{DynamicResource Toast.Border}" BorderThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center" Width="400" MinHeight="100"
+                local:HdrViewOverlay.IsEnabled="True">
             <DockPanel Margin="20,10">
                 <local:ProgressRing Margin="20,0,10,0" Radius="8" />
                 <TextBlock x:Name="Message" Text="{Binding Message}" TextWrapping="Wrap" Foreground="{DynamicResource Toast.Foreground}" VerticalAlignment="Center" />

@@ -30,6 +30,19 @@ namespace NeeView
             this.Root.PreviewMouseDown += (s, e) => this.Root.Focus();
             this.Root.CommandBindings.Add(new CommandBinding(CopyCommand, Copy_Execute));
 
+            // HDR 表示の子ウィンドウの切り抜き（HdrViewOverlay）は、滑り込みのアニメーションではレイアウトが変わらないので気づけない。
+            // 滑り込み終わったときに確かめ直してもらう。
+            if (this.Root.RenderTransform is TranslateTransform slide)
+            {
+                slide.Changed += (s, e) =>
+                {
+                    if (slide.X == 0.0)
+                    {
+                        HdrViewOverlay.Invalidate();
+                    }
+                };
+            }
+
             _toast = toast;
             Refresh();
         }

@@ -32,7 +32,7 @@
             <ContentControl x:Name="MainViewSocket" Grid.Row="1" Content="{Binding LayoutPanel.Content.Value}" />
 
             <local:CaptionBar x:Name="CaptionBar" Grid.Row="0" MinHeight="30" VerticalAlignment="Top" Title="{Binding Title}"
-                    WindowStateManager="{Binding WindowStateManager}">
+                    WindowStateManager="{Binding WindowStateManager}" local:HdrViewOverlay.IsEnabled="True">
 
                 <local:CaptionBar.ContextMenu>
                     <ContextMenu>

@@ -1,6 +1,6 @@
 # HANDOVER
 
-## 次のエージェントへの指示（2026-12-15、コピー用）
+## 次のエージェントへの指示（2026-12-16、コピー用）
 
 以下をそのまま次のエージェントに渡す。
 
@@ -10,7 +10,7 @@
 2. 現在の状態
    - HDR 表示は、表示エリア全体を覆う 1 つの子ウィンドウ `HdrViewPresenter` だけで描く（下の「いまの仕組み」）。
    - 実機で確認済み: ページ送りの黒と暗転の解消、先読みによるページ移動から Present まで 3〜7ms、広色域とゲインマップ、Windows の「SDR コンテンツの明るさ」への追従、表示エリアの別ウィンドウ化、モニターの移動、Windows の HDR の切り替え、DPI の変化、HDR でないモニターでの SDR の出力。
-   - 2026-12-15 の「Windows の設定の変化とデバイスの消失への対応」と HANDOVER の整理は、コミット `ac7e66017` に入っている。パノラマの修正（下の作業 2）は未コミット。コミットは依頼者が行うので、エージェントはコミットしない。git のインデックスも触らない。
+   - ここまでの作業は、すべてコミット `0e9743751` までに入っている。コミットは依頼者が行うので、エージェントはコミットしない。git のインデックスも触らない。
 3. 守ること
    - ページ送りで、子ウィンドウの表示・非表示、重なり順、位置を変えない。画面の切り替えは、同じスワップチェーンへの Present 1 回で行う。
    - 次のページのテクスチャがそろうまで Present しない（前の絵を出したままにする）。準備のできていない絵や、SDR を先に出してから HDR にする表示はしない。watchdog などで表示を強制しない。
@@ -22,10 +22,7 @@
    - 依頼者のモニター（INNOCN GA32V1M、mini-LED。HDR 表示中はローカルディミングを完全には切れない）では、「次の画像が暗く出てから安定する」見え方がある。`HDROUT` で PC の出力の明るさが最初から一定なら、モニター側の反応として追わない。
 4. 次の作業（依頼者に優先順位を確認してから始める。決まらなければ上から）
    1. 背景。市松模様、カスタム（画像）の背景、透過画像の下のページの背景（`PageBackgroundSource`）。いまは単色以外は黒で代わりに塗っている（`HdrViewPresenter.GetBackgroundColor`）。透過画像は表示エリアの背景色と合成している。
-   2. パノラマ表示の確認の続き。2026-12-15 の実機確認で、ページ送りでは隣のページも描けていた（`present ... items=3`）。HDR 表示をオフからオンにすると、次のページ移動まで選択中のページしか出ない不具合があった（`items=1`）。パノラマではコンテナを隠さないように直した（`PageFrameBox.UpdateContainerVisibilityInHdr`）。HDR 表示のオンで隣のページが出ること、ドラッグでスクロールしたときにページ番号が追いかけること、パノラマのオンとオフの切り替えは、依頼者が確認済み（ホイールは依頼者の設定ではズーム）。
-      - その版では、何ページか一気に送ると表示が止まり、別のフォルダーに移るまで変わらなくなった。すべてのコンテナを表示にしたので、画面の外に残ったコンテナ（7〜8 ページ分）まで描こうとし、テクスチャが上限（768MB、1 枚 90MB 前後）を超えた。表示中の絵の分は `Pin` で守られるので、次の絵の分が作るそばから `lru` で捨てられ、いつまでもそろわなかった。
-      - 直したこと（2026-12-15 に実機で確認済み。1 回の絵は最大 4 ページ、同じ画像の作り直しは数秒以上あいだが空いていて、くり返しは無い。ページ移動から Present までの最長は、起動直後の読み込みの 973ms）: `CollectScene` が子ウィンドウと重ならないページを待つ対象・描く対象から外す（`IsInView`。数には入れるので、子ウィンドウを隠す判断は変わらない）。`HdrViewTextureCache.Reserve` で、次の絵に使う画像のテクスチャをそろうまで捨てない（そのあいだは上限を超える）。
-   3. 片付け。呼ばれていない CPU の合成（`UltraHdrImageProcessor.TryCreateHdrBitmap` と、それだけが使うキャッシュや表。`BitmapPictureSource` の `_cachedHdrBitmap` などのキャッシュも、まだ使われているかは確かめていない）、`tools/HdrDiag/Extract-HdrTimeline.ps1` の出なくなったタグ（`HDRCHK`、`HDRGEN`、`HDRHOLD`、`HDRPATH`、`HDRTRACE`、`HDRVIS`、`useTrueHdrSwapChain=`）、`PageFrameContainer` などの HDR の分岐のうち新方式で要らないもの（外すなら 1 つずつ実機で確かめる。下の「ページの表示まわりの HDR の分岐」）。
+   2. 片付け。呼ばれていない CPU の合成（`UltraHdrImageProcessor.TryCreateHdrBitmap` と、それだけが使うキャッシュや表。`BitmapPictureSource` の `_cachedHdrBitmap` などのキャッシュも、まだ使われているかは確かめていない）、`tools/HdrDiag/Extract-HdrTimeline.ps1` の出なくなったタグ（`HDRCHK`、`HDRGEN`、`HDRHOLD`、`HDRPATH`、`HDRTRACE`、`HDRVIS`、`useTrueHdrSwapChain=`）、`PageFrameContainer` などの HDR の分岐のうち新方式で要らないもの（外すなら 1 つずつ実機で確かめる。下の「ページの表示まわりの HDR の分岐」）。
 5. ビルド
    - WSL から `dotnet.exe build NeeView/NeeView.csproj -c Debug -p:Platform=x64 -p:BuildProjectReferences=false -nologo -v minimal`。依存も含めたビルドは、SevenZip が `netstandard2.0` のエラーを出すことがある。
 6. 実機確認
@@ -52,7 +49,16 @@
 - 理由: ページごとに子ウィンドウを出し入れしていた旧方式では、DWM がウィンドウの表示・非表示・重なり順の変化と、スワップチェーンの絵を同じ更新にそろえられず、どの絵も映らない更新（黒）が挟まった（`HDROUT` で確認）。
 - 表示中の `ViewContent` を集め（`CollectScene`。`IsVisible` しか見ない）、画像（`HdrViewImageContentControl`）だけなら背景を塗ってから画像を描く。読み込み中のページやテクスチャ待ちがあれば Present せず前の絵を残す（`hold`）。画像以外のページ、画像エフェクトが有効、表示中のページが無い、HDR 表示がオフのときは子ウィンドウを隠して WPF で描く。
 - 子ウィンドウは `CreateWindowEx` の素の Win32 ウィンドウ（`HwndSource` にすると WPF の描画面が同じウィンドウにでき、大きくズームしたときに描画スレッドが落ちた）。`WS_DISABLED` と `HTTRANSPARENT` でマウスを親に通す。ズーム・パン・回転はシェーダーで描く（画像の 3 隅から位置の対応を求める）。
-- 表示エリアに重なる NeeView 自身の部品（自動で隠れるメニュー、スライダー、フィルムストリップなど）が子ウィンドウの下に隠れるのは、依頼者が許容している。
+- 子ウィンドウは WPF の絵より必ず上に合成されるので、表示エリアに重なる NeeView 自身の部品は子ウィンドウの下に隠れる。次の部品には `HdrViewOverlay.IsEnabled` の印を付け、見えているあいだその四角を子ウィンドウの形から切り抜く（`HdrViewPresenter.UpdateOverlayRegion`、`SetWindowRgn`。ログは `HDRVIEW: region holes=[...]`、角丸は `r<ピクセル>`）。切り抜きはレイアウトが変わるたびと `HdrViewOverlay.Invalidate` で確かめ、変わったときだけ付け直す。ページ送りでは変わらない。
+  - 自動で隠れるメニュー、スライダー、フィルムストリップ（`MainWindow` の `LayerMenuSocket`、`LayerPageSliderSocket`、`LayerFilmStripSocket`）と、別ウィンドウ化した表示エリアの自動で隠れるタイトルバー（`MainViewWindow` の `CaptionBar`）。2026-12-16 に実機で確認済み。
+  - 自動で隠れるサイドパネル（`SidePanelFrameView` の `LeftIconGrid`、`LeftPanel`、右も同じ）、通知（`NormalInfoMessageView` の `InfoTextArea`、`TinyInfoMessageView` の `TinyInfoTextBlock`）、ページのタイトル（`MainWindow` の `PageCaption`）。2026-12-16 に実機で確認済み（パネルの幅を変えると切り抜きも追いかける。通知が消え終わると切り抜きが外れる）。通知とページのタイトルは角丸で切り抜く（`HdrViewOverlay.CornerRadius`）。
+  - 部品自身か先祖の不透明度が 0 なら切り抜かない。通知はフェード（`AutoFadeTriggerAction`）で見えなくなったあとも、文字が消されるまで表示のまま残るため。不透明度の変化ではレイアウトが変わらないので、`AutoFadeTriggerAction` がフェードの始めと終わりに `HdrViewOverlay.Invalidate` を呼ぶ。フェードの途中は切り抜いたまま。
+  - 部品の後ろには画像は出ず、表示エリアの背景が見える（子ウィンドウが覆っているあいだ、ページ側は WPF に画像を描かないため）。通知とページのタイトルは背景が半透明（`Notification.Background` が `#88000000`）なので、SDR のときと違って画像が透けない。スライダーやパネルの不透明度を下げたときも同じ。
+  - 表示エリアの中の部品（`MainView` の、ページが無いときのメッセージ、ルーペの倍率表示 `LoupeInfo`、スライドショーのタイマー `SlideShowTimer`、読み込み中のマーク、処理中の `ProgressRing`）、小さい「読み込み中」の表示（`Generic.xaml` の `PART_NowLoadingTiny`）、トースト（`ToastCard` の `Root`）、処理中の表示（`ProgressBox` の中央の枠）、名前の変更の入力欄（`RenameManager.Add` で印を付ける）。2026-12-16 に実機で確認済み。
+    - スライドショーのタイマーは、中の棒の `Width` が毎フレーム変わるので、棒ではなくタイマー全体（高さ 4 の帯）を切り抜く。棒の伸びていないところは背景が見える。
+    - 「読み込み中」の表示は、`PART_NowLoading` が不透明度 0 近くで `Hidden` になる作りなので、フェードの出始めと消え終わりでレイアウトが変わり、`Invalidate` なしで切り抜きが付く。大きい表示（`PART_NowLoadingNormal`、表示エリア全体を `Window.Background` で塗る）は、HDR 表示では今までどおり出さない（`NowLoadingView.DisplayNowLoading`。読み込みのあいだ前の画像を出したままにする作りと合わないため）。小さい表示（`Tiny`、`TinyIconOnly`）は HDR 表示でも出す。`TinyIconOnly` は背景が透明なので、輪の周りの四角に背景が見える。
+    - トーストは右から滑り込む（`RenderTransform` のアニメーション）。切り抜きは滑り込む前のレイアウトで最後の位置に付くので、滑り込むあいだは背景の四角の中にトーストが入ってくる見え方になる。終わったときに `HdrViewOverlay.Invalidate` を呼ぶ（`ToastCard` のコンストラクター）。
+  - 対象外: `MainView` の `ActiveMarker`（動画の再生のときだけ使い、中の四角が `Hidden` のままで画面に出ない）。サイドパネルの境目の `GridSplitter`（背景が透明なので、切り抜くと画像に細い穴が開く）。ポップアップ（メニュー、ツールチップ、右クリックのメニュー）は別のウィンドウなので、もともと子ウィンドウの上に出る。
 - 子ウィンドウが画像を描いているあいだ（`IsCoveringImages`）、ページ側は WPF に画像を描かない。表示してから 20ms 後に消す。隠すときは、表示中のページの読み込みを待ち（上限 1000ms）、WPF 用の絵を作業用のスレッドで先に作り、WPF の画像を戻して 60ms 後に子ウィンドウを隠す。そのあいだは子ウィンドウが前の絵を出したまま。
 - 親ウィンドウの `WS_CLIPCHILDREN` を外す（`NEEVIEW_HDR_PARENT_KEEP_CLIPCHILDREN=1` で外さない）。付いたままだと子ウィンドウの下が描き直されず、隠した瞬間に古い絵が見える。
 - `HdrWindowTextGuard`（`MainWindow` と `MainViewWindow`）: WPF の `WindowChrome` は `WM_SETTEXT` / `WM_SETICON` のたびに親の `WS_VISIBLE` を一瞬外すので、ページ移動でタイトルが変わるたびに子ウィンドウが 1 回分合成されず、下の WPF の絵が見えた。こちらで先に受け取り、`WS_DLGFRAME` を一瞬外して `DefWindowProc` に渡す。HDR 表示がオンのときだけ動く（`NEEVIEW_HDR_KEEP_CHROME_SETTEXT=1` で無効）。

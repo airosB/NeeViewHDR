@@ -15,7 +15,8 @@
             </b:PropertyChangedTrigger>
         </b:Interaction.Triggers>
 
-        <Border x:Name="InfoTextArea" Margin="0,0,0,40" VerticalAlignment="Bottom" HorizontalAlignment="Center" Background="{DynamicResource Notification.Background}" IsHitTestVisible="False" CornerRadius="10">
+        <Border x:Name="InfoTextArea" Margin="0,0,0,40" VerticalAlignment="Bottom" HorizontalAlignment="Center" Background="{DynamicResource Notification.Background}" IsHitTestVisible="False" CornerRadius="10"
+                local:HdrViewOverlay.IsEnabled="True" local:HdrViewOverlay.CornerRadius="10">
             <DockPanel Margin="20,10"  IsHitTestVisible="False">
                 <Grid DockPanel.Dock="Right"/>
                 <Grid>

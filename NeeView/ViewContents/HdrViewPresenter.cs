@@ -181,6 +181,7 @@ namespace NeeView
             Current = this;
 
             _scanRoot.LayoutUpdated += ScanRoot_LayoutUpdated;
+            HdrViewOverlay.Invalidated += HdrViewOverlay_Invalidated;
             PresentationSource.AddSourceChangedHandler(this, Presenter_SourceChanged);
             _textureCache.Uploaded += TextureCache_Uploaded;
             _textureCache.DeviceLost += TextureCache_DeviceLost;
@@ -282,6 +283,7 @@ namespace NeeView
 
             _parentHwnd = hwndParent.Handle;
             _hwnd = CreateChildWindow(_parentHwnd);
+            _overlayHoles = new();
             PrepareParentWindow(_parentHwnd);
             AcquireDevice();
             StartWatch();
@@ -670,8 +672,193 @@ namespace NeeView
         {
             base.OnWindowPositionChanged(rcBoundingBox);
             CheckParent("window-pos");
+            UpdateOverlayRegion("window-pos");
             RequestRender("window-pos");
         }
+
+        #region 重なる部品の切り抜き
+
+        // 子ウィンドウの形の外枠。子ウィンドウの大きさが変わっても作り直さなくて済むよう、十分に大きくとる。
+        // 子ウィンドウの外の部分は、どのみち描かれない。
+        private const int OverlayRegionExtent = 1 << 16;
+
+        /// <summary>
+        /// 子ウィンドウから切り抜く四角。位置は子ウィンドウの左上からのピクセル。Radiusは角の丸みのピクセルで、0なら角を丸めない。
+        /// </summary>
+        private readonly record struct OverlayHole(int X, int Y, int Width, int Height, int Radius);
+
+        // いま子ウィンドウから切り抜いている四角。切り抜いていなければ空。
+        private List<OverlayHole> _overlayHoles = new();
+
+        private void HdrViewOverlay_Invalidated(object? sender, EventArgs e)
+        {
+            UpdateOverlayRegion("overlay");
+        }
+
+        /// <summary>
+        /// 印の付いた部品（HdrViewOverlay）のうち、見えていて子ウィンドウと重なるものの四角を、子ウィンドウの形から切り抜く。
+        /// 切り抜いた部分には、親ウィンドウに WPF が描いた部品が見える。親の WS_CLIPCHILDREN を外しているので、子ウィンドウの下も WPF が描いている。
+        /// 部品の後ろには画像は出ない（子ウィンドウが覆っているあいだ、ページ側は WPF に画像を描かないため）。
+        /// 切り抜きは、部品が出たり消えたりしたときだけ変わる。ページ送りでは変わらない。
+        /// </summary>
+        private void UpdateOverlayRegion(string reason)
+        {
+            if (_disposed || _hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            var holes = CollectOverlayHoles();
+            if (holes.SequenceEqual(_overlayHoles))
+            {
+                return;
+            }
+
+            if (!ApplyOverlayRegion(holes))
+            {
+                return;
+            }
+
+            _overlayHoles = holes;
+            var description = holes.Count == 0 ? "none" : string.Join(";", holes.Select(x => $"{x.X},{x.Y},{x.Width}x{x.Height}" + (x.Radius > 0 ? $"r{x.Radius}" : "")));
+            Write($"region holes=[{description}] reason={reason}");
+        }
+
+        private List<OverlayHole> CollectOverlayHoles()
+        {
+            var holes = new List<OverlayHole>();
+            if (!IsVisible || PresentationSource.FromVisual(this) is not HwndSource source || source.CompositionTarget is null)
+            {
+                return holes;
+            }
+
+            var toDevice = source.CompositionTarget.TransformToDevice;
+            var bounds = new Rect(RenderSize);
+            foreach (var element in HdrViewOverlay.GetElements())
+            {
+                if (!element.IsVisible || element.ActualWidth <= 0.0 || element.ActualHeight <= 0.0 || IsTransparent(element))
+                {
+                    continue;
+                }
+
+                // 別のウィンドウにある部品は重ならない（表示エリアを別ウィンドウにしたときのメインウィンドウのメニューなど）。
+                if (!ReferenceEquals(PresentationSource.FromVisual(element), source))
+                {
+                    continue;
+                }
+
+                Rect rect;
+                try
+                {
+                    rect = element.TransformToVisual(this).TransformBounds(new Rect(element.RenderSize));
+                }
+                catch (InvalidOperationException)
+                {
+                    continue;
+                }
+
+                rect.Intersect(bounds);
+                if (rect.IsEmpty || rect.Width <= 0.0 || rect.Height <= 0.0)
+                {
+                    continue;
+                }
+
+                // 部品はレイアウトの丸め（UseLayoutRounding）でピクセルにそろっているので、近いピクセルに丸める。
+                // 外側へ広げると、部品の縁に子ウィンドウの下の背景が 1 ピクセル見えてしまう。
+                rect.Transform(toDevice);
+                var left = (int)Math.Round(rect.Left);
+                var top = (int)Math.Round(rect.Top);
+                var right = (int)Math.Round(rect.Right);
+                var bottom = (int)Math.Round(rect.Bottom);
+                var radius = (int)Math.Round(HdrViewOverlay.GetCornerRadius(element) * toDevice.M11);
+                if (right > left && bottom > top)
+                {
+                    holes.Add(new OverlayHole(left, top, right - left, bottom - top, Math.Max(radius, 0)));
+                }
+            }
+
+            return holes;
+        }
+
+        /// <summary>
+        /// 部品自身か先祖の不透明度が 0 か。通知はフェードで消えたあとも、文字が消されるまでは表示のまま残るため。
+        /// </summary>
+        private static bool IsTransparent(FrameworkElement element)
+        {
+            for (DependencyObject? node = element; node is not null; node = VisualTreeHelper.GetParent(node))
+            {
+                if (node is UIElement uiElement && uiElement.Opacity <= 0.0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private bool ApplyOverlayRegion(List<OverlayHole> holes)
+        {
+            if (holes.Count == 0)
+            {
+                if (SetWindowRgn(_hwnd, IntPtr.Zero, true) == 0)
+                {
+                    Write($"region clear failed error={Marshal.GetLastWin32Error()}");
+                    return false;
+                }
+
+                return true;
+            }
+
+            var region = CreateRectRgn(0, 0, OverlayRegionExtent, OverlayRegionExtent);
+            if (region == IntPtr.Zero)
+            {
+                Write("region create failed");
+                return false;
+            }
+
+            foreach (var hole in holes)
+            {
+                var holeRegion = hole.Radius > 0
+                    ? CreateRoundRectRgn(hole.X, hole.Y, hole.X + hole.Width, hole.Y + hole.Height, hole.Radius * 2, hole.Radius * 2)
+                    : CreateRectRgn(hole.X, hole.Y, hole.X + hole.Width, hole.Y + hole.Height);
+                if (holeRegion == IntPtr.Zero)
+                {
+                    continue;
+                }
+
+                CombineRgn(region, region, holeRegion, RGN_DIFF);
+                DeleteObject(holeRegion);
+            }
+
+            // 成功したら、形の持ち主はシステムになるので消さない。
+            if (SetWindowRgn(_hwnd, region, true) == 0)
+            {
+                Write($"region set failed error={Marshal.GetLastWin32Error()}");
+                DeleteObject(region);
+                return false;
+            }
+
+            return true;
+        }
+
+        private const int RGN_DIFF = 4;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateRectRgn(int nLeftRect, int nTopRect, int nRightRect, int nBottomRect);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateRoundRectRgn(int nLeftRect, int nTopRect, int nRightRect, int nBottomRect, int nWidthEllipse, int nHeightEllipse);
+
+        [DllImport("gdi32.dll")]
+        private static extern int CombineRgn(IntPtr hrgnDest, IntPtr hrgnSrc1, IntPtr hrgnSrc2, int fnCombineMode);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr hObject);
+
+        #endregion
 
         protected override void Dispose(bool disposing)
         {
@@ -679,6 +866,7 @@ namespace NeeView
             {
                 _disposed = true;
                 _scanRoot.LayoutUpdated -= ScanRoot_LayoutUpdated;
+                HdrViewOverlay.Invalidated -= HdrViewOverlay_Invalidated;
                 PresentationSource.RemoveSourceChangedHandler(this, Presenter_SourceChanged);
                 DetachParentHook();
                 foreach (var subscription in _subscriptions)
@@ -1000,6 +1188,9 @@ namespace NeeView
 
         private void ScanRoot_LayoutUpdated(object? sender, EventArgs e)
         {
+            // LayoutUpdatedは、このUIスレッドのどの要素のレイアウトが変わっても来る。
+            // 自動で隠れるメニューなどの表示が切り替わったときも来るので、ここで切り抜きを合わせる。
+            UpdateOverlayRegion("layout");
             RequestRender("layout");
         }
 

@@ -89,7 +89,11 @@ namespace NeeView
 
             if (isDisplay && Config.Current.Notice.NowLoadingShowMessageStyle != ShowMessageStyle.None)
             {
-                if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
+                // HDR 表示では、大きい表示（表示エリア全体を背景色で塗る）を出さない。
+                // 子ウィンドウは読み込みのあいだ前の画像を出したままにするので、全体を塗ると黒い画面が挟まって見える。
+                // 小さい表示は、子ウィンドウから切り抜いて出す（PART_NowLoadingTiny の HdrViewOverlay）。
+                var style = Config.Current.Notice.NowLoadingShowMessageStyle;
+                if (Config.Current.Image.Standard.IsHdrDisplayEnabled && style is ShowMessageStyle.Normal or ShowMessageStyle.NormalIconOnly)
                 {
                     // In HDR rendering path, full-screen loading fade can appear as black insertion.
                     _nowLoading.BeginAnimation(UIElement.OpacityProperty, null, HandoffBehavior.SnapshotAndReplace);

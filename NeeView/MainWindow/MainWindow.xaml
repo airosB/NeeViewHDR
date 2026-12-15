@@ -178,7 +178,8 @@
 
 
             <!-- Menu Layer -->
-            <ContentControl x:Name="LayerMenuSocket" VerticalAlignment="Top" Visibility="Collapsed" Focusable="False" KeyboardNavigation.TabNavigation="Local" KeyboardNavigation.TabIndex="1">
+            <ContentControl x:Name="LayerMenuSocket" VerticalAlignment="Top" Visibility="Collapsed" Focusable="False" KeyboardNavigation.TabNavigation="Local" KeyboardNavigation.TabIndex="1"
+                    local:HdrViewOverlay.IsEnabled="True">
                 <behaviors:Interaction.Behaviors>
                     <nwc:AutoHideBehavior Name="MenuBar" Screen="{Binding ElementName=Root}" Dock="Top" IsEnabled="{Binding Model.CanHideMenu}" DelayTime="{Binding AutoHideConfig.AutoHideDelayTime}"
                             DelayVisibleTime="{Binding AutoHideConfig.AutoHideDelayVisibleTime}" FocusLockMode="{Binding AutoHideConfig.AutoHideFocusLockMode}"
@@ -195,10 +196,10 @@
                             IsKeyDownDelayEnabled="{Binding AutoHideConfig.IsAutoHideKeyDownDelay}" HitTestMargin="{Binding AutoHideConfig.AutoHideHitTestVerticalMargin}"
                             Description="{Binding StatusAutoHideDescription}" IsVisibleLocked="{Binding Model.IsPanelVisibleLocked}" />
                 </behaviors:Interaction.Behaviors>
-                <ContentControl x:Name="LayerPageSliderSocket" DockPanel.Dock="Bottom" IsTabStop="False" />
+                <ContentControl x:Name="LayerPageSliderSocket" DockPanel.Dock="Bottom" IsTabStop="False" local:HdrViewOverlay.IsEnabled="True" />
                 <Grid x:Name="LayerStatusAreaPadding" DockPanel.Dock="Bottom" Height="{Binding ElementName=DockPageSliderSocket, Path=ActualHeight}"
                         Visibility="{Binding ElementName=LayerFilmStripSocket, Path=Visibility}" />
-                <ContentControl x:Name="LayerFilmStripSocket" DockPanel.Dock="Bottom" IsTabStop="False">
+                <ContentControl x:Name="LayerFilmStripSocket" DockPanel.Dock="Bottom" IsTabStop="False" local:HdrViewOverlay.IsEnabled="True">
                     <behaviors:Interaction.Behaviors>
                         <nwc:AutoHideBehavior Name="FilmStripAutoHide" Screen="{Binding ElementName=Root}" Dock="Bottom" IsEnabled="{Binding Model.CanHideFilmStrip}" DelayTime="{Binding AutoHideConfig.AutoHideDelayTime}"
                                 DelayVisibleTime="{Binding AutoHideConfig.AutoHideDelayVisibleTime}" FocusLockMode="{Binding AutoHideConfig.AutoHideFocusLockMode}"
@@ -217,7 +218,7 @@
 
             <!-- Page title -->
             <Border x:Name="PageCaption" Grid.Row="1" VerticalAlignment="Bottom" HorizontalAlignment="Center" Background="{DynamicResource Notification.Background}" IsHitTestVisible="False"
-                    CornerRadius="10" Margin="0,0,0,5">
+                    CornerRadius="10" Margin="0,0,0,5" local:HdrViewOverlay.IsEnabled="True" local:HdrViewOverlay.CornerRadius="10">
                 <TextBlock VerticalAlignment="Center" HorizontalAlignment="Center" Text="{Binding PageTitle.Title}" FontSize="20.0"
                         Foreground="{DynamicResource Notification.Foreground}" Margin="20,5" TextWrapping="Wrap" />
             </Border>

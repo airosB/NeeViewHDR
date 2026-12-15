@@ -55,7 +55,12 @@ namespace NeeView
 
             // 不透明度を0.0にするアニメを開始
             var ani = new DoubleAnimation(1, 0, fadeTime) { BeginTime = beginTime };
+
+            // HDR 表示の子ウィンドウの切り抜き（HdrViewOverlay）は、不透明度が 0 の部品を切り抜かない。
+            // 不透明度が変わってもレイアウトは変わらないので、表示に戻したときと消え終わったときに確かめ直してもらう。
+            ani.Completed += (s, e) => HdrViewOverlay.Invalidate();
             element.BeginAnimation(UIElement.OpacityProperty, ani);
+            HdrViewOverlay.Invalidate();
         }
     }
 

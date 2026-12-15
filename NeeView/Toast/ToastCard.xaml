@@ -77,7 +77,8 @@
     </UserControl.Resources>
 
     <Border x:Name="Root" MinWidth="400" MaxWidth="500" MinHeight="100" Margin="20,40" HorizontalAlignment="Right" VerticalAlignment="Bottom" Background="{DynamicResource Toast.Background}"
-            BorderBrush="{DynamicResource Toast.Border}" BorderThickness="1" RenderTransformOrigin="1,1" Focusable="True">
+            BorderBrush="{DynamicResource Toast.Border}" BorderThickness="1" RenderTransformOrigin="1,1" Focusable="True"
+            local:HdrViewOverlay.IsEnabled="True">
         <Border.RenderTransform>
             <TranslateTransform X="0" />
         </Border.RenderTransform>

@@ -64,6 +64,8 @@ namespace NeeView
 
             rename.SyncLayout();
 
+            // 名前の変更の入力欄は、自動で隠れるパネルなどの上に出るので、HDR 表示の子ウィンドウからも切り抜く。
+            HdrViewOverlay.SetIsEnabled(rename, true);
             this.Children.Add(rename);
 
             rename.SetTargetVisibility(Visibility.Hidden);
