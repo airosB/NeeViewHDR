@@ -52,6 +52,33 @@ namespace NeeView
         private ID3D11Device? _device;
         private ID3D11DeviceContext? _context;
         private IDXGISwapChain1? _swapChain;
+
+        // デバイスが使えなくなったときの、前のデバイスのスワップチェーン。
+        // 新しいデバイスで次の絵を描けるようになるまで、子ウィンドウに前の絵を残しておくために捨てずに持つ。
+        private IDXGISwapChain1? _retiredSwapChain;
+
+        // デバイスを作り直そうとして作れなかったとき true。見張りのたびに作り直しを試す。
+        private bool _isDeviceRetryPending;
+
+        // 出力の色空間を決めたときの、モニターの表示の状態（HdrDisplayEnvironment.MonitorDisplayState.Signature）。
+        // Windowsの設定（HDRの切り替え、SDRコンテンツの明るさ）が変わったかを見分けるのに使う。
+        private string? _outputSignature;
+
+        // DXGIの出力の情報と表示経路の情報で、HDRの状態が食い違ったまま決めた回数。
+        // 切り替えの直後はDXGIの情報が遅れることがあるので、何回か決め直す。
+        private int _outputMismatchCount;
+        private const int MaxOutputMismatchRetries = 5;
+
+        // 次に描くときに、出力の色空間を決め直すか。
+        private bool _isOutputDirty;
+
+        // SDRで出力するとき、バッファに線形の値を書くか（浮動小数点のバッファはscRGBとして扱われるため）。
+        private bool _isSdrLinear;
+
+        // Windowsの設定の変化と、デバイスが使えなくなったことを確かめる間隔。
+        private const int WatchIntervalMs = 1000;
+        private System.Windows.Threading.DispatcherTimer? _watchTimer;
+        private bool _isWatchCostLogged;
         private ID3D11VertexShader? _vertexShader;
         private ID3D11PixelShader? _pixelShader;
         private ID3D11Buffer? _constantBuffer;
@@ -156,6 +183,7 @@ namespace NeeView
             _scanRoot.LayoutUpdated += ScanRoot_LayoutUpdated;
             PresentationSource.AddSourceChangedHandler(this, Presenter_SourceChanged);
             _textureCache.Uploaded += TextureCache_Uploaded;
+            _textureCache.DeviceLost += TextureCache_DeviceLost;
             _subscriptions.Add(Config.Current.ImageEffect.SubscribePropertyChanged(nameof(ImageEffectConfig.IsEnabled), (s, e) => RequestRender("effect-changed")));
             _subscriptions.Add(Config.Current.Image.Standard.SubscribePropertyChanged(nameof(ImageStandardConfig.IsHdrDisplayEnabled), (s, e) => RequestRender("hdr-toggle")));
         }
@@ -255,18 +283,29 @@ namespace NeeView
             _parentHwnd = hwndParent.Handle;
             _hwnd = CreateChildWindow(_parentHwnd);
             PrepareParentWindow(_parentHwnd);
-
-            if (HdrSharedDevice.TryAcquire(out var device, out var context))
-            {
-                _device = device;
-                _context = context;
-                CreatePipeline();
-                _textureCache.SetDevice(_device);
-            }
+            AcquireDevice();
+            StartWatch();
 
             Write($"window build hwnd=0x{_hwnd.ToInt64():X} parent=0x{_parentHwnd.ToInt64():X} device={_device is not null} pipeline={_pixelShader is not null}");
             RequestRender("build");
             return new HandleRef(this, _hwnd);
+        }
+
+        /// <summary>
+        /// 共有のデバイスを借りて、シェーダーを用意する。
+        /// </summary>
+        private bool AcquireDevice()
+        {
+            if (!HdrSharedDevice.TryAcquire(out var device, out var context))
+            {
+                return false;
+            }
+
+            _device = device;
+            _context = context;
+            CreatePipeline();
+            _textureCache.SetDevice(_device);
+            return true;
         }
 
         /// <summary>
@@ -310,15 +349,251 @@ namespace NeeView
 
         private IntPtr ParentWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
-            // ウィンドウを動かしても、WPFのレイアウトは変わらないので描き直しの要求が来ない。
-            // ここで子ウィンドウのいるモニターを確かめ、変わっていたら描き直しを求める（描く前にRecheckOutputで決め直す）。
-            if (msg == WM_WINDOWPOSCHANGED && IsMonitorChanged())
+            switch (msg)
             {
-                RequestRender("monitor-changed");
+                case WM_WINDOWPOSCHANGED:
+                    // ウィンドウを動かしても、WPFのレイアウトは変わらないので描き直しの要求が来ない。
+                    // ここで子ウィンドウのいるモニターを確かめ、変わっていたら描き直しを求める（描く前にRecheckOutputで決め直す）。
+                    if (IsMonitorChanged())
+                    {
+                        RequestRender("monitor-changed");
+                    }
+                    break;
+
+                case WM_DISPLAYCHANGE:
+                    // 解像度や、WindowsのHDRの切り替えなど。DXGIの情報が追いつくのが遅れても、見張り（OnWatch）で決め直す。
+                    Write($"display message msg=WM_DISPLAYCHANGE bpp={wParam.ToInt64()} size={lParam.ToInt64() & 0xFFFF}x{(lParam.ToInt64() >> 16) & 0xFFFF}");
+                    MarkOutputDirty("display-change");
+                    break;
+
+                case WM_SETTINGCHANGE:
+                    // SDRコンテンツの明るさを変えたときに届くかは確かめていない。届かなくても見張りで気づく。
+                    CheckDisplayState("setting-change");
+                    break;
+
+                case WM_DPICHANGED:
+                    Write($"display message msg=WM_DPICHANGED dpi={wParam.ToInt64() & 0xFFFF}");
+                    RequestRender("dpi-changed");
+                    break;
             }
 
             return IntPtr.Zero;
         }
+
+        #region Windowsの設定の変化とデバイスの消失
+
+        private void StartWatch()
+        {
+            if (_watchTimer is not null)
+            {
+                return;
+            }
+
+            _watchTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background, Dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(WatchIntervalMs),
+            };
+            _watchTimer.Tick += (s, e) => OnWatch();
+            _watchTimer.Start();
+        }
+
+        private void StopWatch()
+        {
+            _watchTimer?.Stop();
+            _watchTimer = null;
+        }
+
+        /// <summary>
+        /// 一定の間隔で、デバイスが使えるかと、モニターの表示の状態が変わっていないかを確かめる。
+        /// 何も描いていないあいだにデバイスが使えなくなったり、Windowsの設定が変わったりしても気づけるようにする。
+        /// </summary>
+        private void OnWatch()
+        {
+            if (_disposed || _hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            var start = HdrPerfLog.Now;
+            if (_isDeviceRetryPending)
+            {
+                RetryAcquireDevice();
+            }
+            else
+            {
+                CheckDeviceLost("watch");
+            }
+
+            CheckDisplayState("watch");
+
+            var elapsed = HdrPerfLog.Since(start);
+            if (!_isWatchCostLogged || elapsed >= 5.0)
+            {
+                _isWatchCostLogged = true;
+                Write($"watch elapsed={elapsed:0.00}");
+            }
+        }
+
+        /// <summary>
+        /// モニターの表示の状態が、出力の色空間を決めたときと違えば、決め直して描き直す。
+        /// </summary>
+        private void CheckDisplayState(string reason)
+        {
+            if (_swapChain is null || _hwnd == IntPtr.Zero || _isOutputDirty)
+            {
+                return;
+            }
+
+            var monitor = MonitorFromWindow(_hwnd, MonitorDefaultToNearest);
+            if (monitor != _swapChainMonitor)
+            {
+                // 別のモニターに移ったときは、ParentWndProcとEvaluateで決め直す。
+                return;
+            }
+
+            if (!HdrDisplayEnvironment.TryGetMonitorDisplayState(monitor, out var state, out _))
+            {
+                return;
+            }
+
+            if (!string.Equals(state.Signature, _outputSignature, StringComparison.Ordinal))
+            {
+                Write($"display state changed reason={reason} before=({_outputSignature ?? "none"}) after=({state.Signature})");
+                MarkOutputDirty(reason);
+            }
+        }
+
+        /// <summary>
+        /// 次に描くときに出力の色空間を決め直し、絵の中身が同じでも描き直す。
+        /// </summary>
+        private void MarkOutputDirty(string reason)
+        {
+            if (_swapChain is null)
+            {
+                // スワップチェーンを作るときに決めるので、ここでは何もしない。
+                return;
+            }
+
+            _isOutputDirty = true;
+            _lastDescription = null;
+            RequestRender(reason);
+        }
+
+        private void TextureCache_DeviceLost()
+        {
+            // 作業用のスレッドから呼ばれる。デバイスの作り直しは UI スレッドで行う。
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (!_disposed)
+                {
+                    CheckDeviceLost("upload");
+                }
+            });
+        }
+
+        /// <summary>
+        /// デバイスが使えなくなっていたら、作り直す。作り直したら true を返す。
+        /// </summary>
+        private bool CheckDeviceLost(string where, int hr = 0)
+        {
+            if (_device is null)
+            {
+                return false;
+            }
+
+            var isLostCode = hr == Vortice.DXGI.ResultCode.DeviceRemoved.Code
+                || hr == Vortice.DXGI.ResultCode.DeviceReset.Code
+                || hr == Vortice.DXGI.ResultCode.DeviceHung.Code;
+            if (!isLostCode && !HdrViewTextureCache.IsDeviceRemoved(_device))
+            {
+                return false;
+            }
+
+            RecoverDevice(where, hr);
+            return true;
+        }
+
+        /// <summary>
+        /// 使えなくなったデバイスと、それで作ったもの（シェーダー、テクスチャ）を捨て、新しいデバイスで作り直す。
+        /// </summary>
+        /// <remarks>
+        /// 前のスワップチェーンはすぐには捨てず、新しいデバイスで次の絵を描くときに捨てる（EnsureSwapChain）。
+        /// 先に捨てると、テクスチャを作り直しているあいだ、子ウィンドウに何も映らなくなるため。
+        /// 前のスワップチェーンの絵がそのあいだも映っているかは、GPUとDWMの動きによる（確かめていない）。
+        /// </remarks>
+        private void RecoverDevice(string where, int hr)
+        {
+            var lost = _device!;
+            int removedReason;
+            try
+            {
+                removedReason = lost.DeviceRemovedReason.Code;
+            }
+            catch
+            {
+                removedReason = 0;
+            }
+
+            Write($"device lost where={where} hr=0x{hr:X8} removedReason=0x{removedReason:X8}");
+
+            _textureCache.SetDevice(null);
+            _textureCache.Clear();
+            if (_swapChain is not null)
+            {
+                _retiredSwapChain?.Dispose();
+                _retiredSwapChain = _swapChain;
+                _swapChain = null;
+            }
+
+            _swapChainMonitor = IntPtr.Zero;
+            _outputMode = OutputMode.None;
+            _outputSignature = null;
+            _isOutputDirty = false;
+            DisposePipeline();
+            _device = null;
+            _context = null;
+            HdrSharedDevice.ReportLost(lost);
+            HdrSharedDevice.Release();
+
+            _lastDescription = null;
+            _lastItemIds = null;
+            RetryAcquireDevice();
+        }
+
+        /// <summary>
+        /// デバイスを借り直す。借りられなければ、見張りのたびに試す。
+        /// 借りられないあいだは、子ウィンドウを隠してWPFで描く（Evaluateのno-pipeline）。
+        /// </summary>
+        private void RetryAcquireDevice()
+        {
+            var wasPending = _isDeviceRetryPending;
+            var acquired = AcquireDevice();
+            if (acquired && _pixelShader is null)
+            {
+                // シェーダーを作れなかった。デバイスを返して、次の見張りでやり直す。
+                _textureCache.SetDevice(null);
+                DisposePipeline();
+                _device = null;
+                _context = null;
+                HdrSharedDevice.Release();
+                acquired = false;
+            }
+
+            _isDeviceRetryPending = !acquired;
+
+            // 作れないあいだは毎回同じログになるので、最初の1回と、作れたときだけ書く。
+            if (acquired || !wasPending)
+            {
+                Write($"device recreated success={acquired}");
+            }
+
+            if (acquired)
+            {
+                RequestRender("device-recreated");
+            }
+        }
+
+        #endregion
 
         /// <summary>
         /// 子ウィンドウのいるモニターが、スワップチェーンの色空間を決めたときと違うか。
@@ -381,6 +656,7 @@ namespace NeeView
         {
             Write($"window destroy hwnd=0x{hwnd.Handle.ToInt64():X}");
             StopRendering();
+            StopWatch();
             DetachParentHook();
             ReleaseGraphics();
             if (hwnd.Handle != IntPtr.Zero)
@@ -410,7 +686,10 @@ namespace NeeView
                     subscription.Dispose();
                 }
                 _subscriptions.Clear();
+                _textureCache.Uploaded -= TextureCache_Uploaded;
+                _textureCache.DeviceLost -= TextureCache_DeviceLost;
                 StopRendering();
+                StopWatch();
                 _coverToken++;
                 _hideToken++;
                 if (ReferenceEquals(Current, this))
@@ -428,10 +707,33 @@ namespace NeeView
         {
             _textureCache.SetDevice(null);
             _textureCache.Clear();
+            DisposeSwapChain();
+            DisposePipeline();
+            _lastDescription = null;
+            _isDeviceRetryPending = false;
+
+            if (_device is not null)
+            {
+                _device = null;
+                _context = null;
+                HdrSharedDevice.Release();
+            }
+        }
+
+        private void DisposeSwapChain()
+        {
             _swapChain?.Dispose();
             _swapChain = null;
+            _retiredSwapChain?.Dispose();
+            _retiredSwapChain = null;
             _swapChainMonitor = IntPtr.Zero;
             _outputMode = OutputMode.None;
+            _outputSignature = null;
+            _isOutputDirty = false;
+        }
+
+        private void DisposePipeline()
+        {
             _constantBuffer?.Dispose();
             _constantBuffer = null;
             _vertexShader?.Dispose();
@@ -444,14 +746,6 @@ namespace NeeView
             _pointSampler = null;
             _rasterizerState?.Dispose();
             _rasterizerState = null;
-            _lastDescription = null;
-
-            if (_device is not null)
-            {
-                _device = null;
-                _context = null;
-                HdrSharedDevice.Release();
-            }
         }
 
         // スワップチェーンを載せる子ウィンドウ。WPF の描画先（HwndSource）にはしない。
@@ -618,6 +912,9 @@ namespace NeeView
 
         private const uint MonitorDefaultToNearest = 2;
         private const int WM_WINDOWPOSCHANGED = 0x0047;
+        private const int WM_SETTINGCHANGE = 0x001A;
+        private const int WM_DISPLAYCHANGE = 0x007E;
+        private const int WM_DPICHANGED = 0x02E0;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct Win32Rect
@@ -719,7 +1016,7 @@ namespace NeeView
             catch (Exception ex)
             {
                 Write($"error {ex.GetType().Name}: {ex.Message}");
-                changed = false;
+                changed = CheckDeviceLost("exception", ex.HResult);
             }
 
             if (changed || _forcePresentTicks > 0)
@@ -847,9 +1144,10 @@ namespace NeeView
             var background = GetBackgroundColor();
             var description = Describe(width, height, background, scene);
 
-            // 別のモニターに移ったときは、絵の中身が同じでも出力の色空間を決め直して描き直す。
+            // 別のモニターに移ったときと、Windowsの設定が変わったときは、絵の中身が同じでも出力の色空間を決め直して描き直す。
             var monitorChanged = IsMonitorChanged();
-            if (!_isHidden && _forcePresentTicks <= 0 && !monitorChanged && string.Equals(description, _lastDescription, StringComparison.Ordinal))
+            var outputDirty = monitorChanged || _isOutputDirty;
+            if (!_isHidden && _forcePresentTicks <= 0 && !outputDirty && string.Equals(description, _lastDescription, StringComparison.Ordinal))
             {
                 return false;
             }
@@ -892,13 +1190,18 @@ namespace NeeView
             _textureCache.Trim();
             var perfTexture = HdrPerfLog.Now;
 
-            if (monitorChanged)
+            if (outputDirty)
             {
-                RecheckOutput(reason);
+                RecheckOutput(reason, force: _isOutputDirty);
             }
 
             if (!Render(width, height, background, scene, textures))
             {
+                if (CheckDeviceLost("render"))
+                {
+                    return true;
+                }
+
                 return SetHidden("render-failed");
             }
 
@@ -907,6 +1210,17 @@ namespace NeeView
             var perfRender = HdrPerfLog.Now;
             var present = _swapChain!.Present(isNewItemSet ? 1u : 0u, PresentFlags.None);
             var perfPresent = HdrPerfLog.Now;
+
+            if (present.Failure)
+            {
+                // DXGI_ERROR_DEVICE_REMOVED、DXGI_ERROR_DEVICE_RESET など。デバイスを作り直し、テクスチャがそろってから描き直す。
+                if (CheckDeviceLost("present", present.Code))
+                {
+                    return true;
+                }
+
+                Write($"present failed hr=0x{present.Code:X8}");
+            }
 
             if (isNewItemSet)
             {
@@ -1103,10 +1417,7 @@ namespace NeeView
             }
 
             _textureCache.Clear();
-            _swapChain?.Dispose();
-            _swapChain = null;
-            _swapChainMonitor = IntPtr.Zero;
-            _outputMode = OutputMode.None;
+            DisposeSwapChain();
         }
 
         private Color GetBackgroundColor()
@@ -1198,7 +1509,7 @@ namespace NeeView
                     UvRect = uvRect,
                     MapOrigin = mapOrigin,
                     MapAxisY = mapAxisY,
-                    OutputParams = new Vector4((float)_outputMode, _paperWhiteNits, 0.0f, texture.Kind),
+                    OutputParams = new Vector4((float)_outputMode, _paperWhiteNits, _isSdrLinear ? 1.0f : 0.0f, texture.Kind),
                     Flags = new Vector4(item.Control.IsNearestNeighbor ? 1.0f : 0.0f, item.Control.HasAlpha ? 1.0f : 0.0f, texture.LutView is not null ? 1.0f : 0.0f, 0.0f),
                     BackgroundSrgb = backgroundSrgb,
                 };
@@ -1279,7 +1590,10 @@ namespace NeeView
                     return new Color4(linear.X * scale, linear.Y * scale, linear.Z * scale, 1.0f);
 
                 default:
-                    return new Color4(srgb.X, srgb.Y, srgb.Z, 1.0f);
+                    // SDRの出力。浮動小数点のバッファ（scRGB）には線形の値、ほかはsRGBの値のまま書く。
+                    return _isSdrLinear
+                        ? new Color4(linear.X, linear.Y, linear.Z, 1.0f)
+                        : new Color4(srgb.X, srgb.Y, srgb.Z, 1.0f);
             }
         }
 
@@ -1333,25 +1647,44 @@ namespace NeeView
                 if (result.Success)
                 {
                     Write($"swapchain resized {desc.Width}x{desc.Height} -> {newWidth}x{newHeight}");
-                    _outputMode = ApplyColorSpace(_swapChain);
+                    _outputMode = ApplyColorSpace(_swapChain, MonitorFromWindow(_hwnd, MonitorDefaultToNearest));
                     return;
                 }
 
                 Write($"swapchain resize failed hr=0x{result.Code:X8}");
+                if (CheckDeviceLost("resize", result.Code))
+                {
+                    return;
+                }
+
                 _swapChain.Dispose();
                 _swapChain = null;
+            }
+
+            // デバイスを作り直したあとは、ここで前のデバイスのスワップチェーンを捨てる。
+            // 1つの子ウィンドウに、flip modelのスワップチェーンは1つしか作れない。
+            if (_retiredSwapChain is not null)
+            {
+                _retiredSwapChain.Dispose();
+                _retiredSwapChain = null;
+                Write("swapchain retired one disposed");
             }
 
             using var dxgiDevice = _device.QueryInterface<IDXGIDevice>();
             using var adapter = dxgiDevice.GetAdapter();
             using var factory = adapter.GetParent<IDXGIFactory2>();
 
-            var profile = HdrDisplayEnvironment.GetCurrentProfile();
+            // バッファの形式は、子ウィンドウのいるモニターがHDRならHDR10用、そうでなければ浮動小数点にする。
+            // あとでWindowsの設定が変わっても、どちらの形式もHDRとSDRの両方に出せる（ApplyColorSpace）。
+            var monitor = MonitorFromWindow(_hwnd, MonitorDefaultToNearest);
+            var isHdrMonitor = HdrDisplayEnvironment.TryGetOutputDescription(monitor, out var monitorOutput)
+                ? IsHdrOutputColorSpace(monitorOutput.ColorSpace)
+                : HdrDisplayEnvironment.GetCurrentProfile().IsAdvancedColorEnabled;
             var swapChainDesc = new SwapChainDescription1()
             {
                 Width = (uint)Math.Min(MaxSwapChainDimension, width),
                 Height = (uint)Math.Min(MaxSwapChainDimension, height),
-                Format = profile.IsAdvancedColorEnabled ? Format.R10G10B10A2_UNorm : Format.R16G16B16A16_Float,
+                Format = isHdrMonitor ? Format.R10G10B10A2_UNorm : Format.R16G16B16A16_Float,
                 Stereo = false,
                 SampleDescription = new SampleDescription(1, 0),
                 BufferUsage = Usage.RenderTargetOutput,
@@ -1363,31 +1696,31 @@ namespace NeeView
             };
 
             _swapChain = factory.CreateSwapChainForHwnd(_device, _hwnd, swapChainDesc);
-            _outputMode = ApplyColorSpace(_swapChain);
+            _outputMode = ApplyColorSpace(_swapChain, monitor);
             if (swapChainDesc.Format == Format.R10G10B10A2_UNorm && _outputMode != OutputMode.Hdr10)
             {
                 // HDR10 にできなかったときは、浮動小数点のバッファで scRGB を試す。
                 _swapChain.Dispose();
                 swapChainDesc.Format = Format.R16G16B16A16_Float;
                 _swapChain = factory.CreateSwapChainForHwnd(_device, _hwnd, swapChainDesc);
-                _outputMode = ApplyColorSpace(_swapChain);
+                _outputMode = ApplyColorSpace(_swapChain, monitor);
             }
 
-            _swapChainMonitor = MonitorFromWindow(_hwnd, MonitorDefaultToNearest);
-            Write($"swapchain created format={swapChainDesc.Format} size={swapChainDesc.Width}x{swapChainDesc.Height} out={_outputMode} paperWhite={_paperWhiteNits:0.0} peak={_displayPeakNits:0.0} headroom={GetDisplayHeadroomLog2():0.###}");
+            _swapChainMonitor = monitor;
+            Write($"swapchain created format={swapChainDesc.Format} size={swapChainDesc.Width}x{swapChainDesc.Height} out={_outputMode} sdrLinear={_isSdrLinear} paperWhite={_paperWhiteNits:0.0} peak={_displayPeakNits:0.0} headroom={GetDisplayHeadroomLog2():0.###}");
         }
 
         /// <summary>
-        /// 子ウィンドウのいるモニターが、スワップチェーンを作ったときと変わっていたら、
+        /// 子ウィンドウのいるモニターが、スワップチェーンを作ったときと変わっていたら（forceのときは変わっていなくても）、
         /// 出力の色空間、SDRの白の明るさ、モニターの最大の明るさを決め直す。
-        /// 表示エリアを別ウィンドウにすると、別のモニターに出ることがある。
+        /// 別のモニターに移ったときと、Windowsの設定（HDRの切り替え、SDRコンテンツの明るさ）が変わったときに呼ぶ。
         /// </summary>
         /// <remarks>
         /// スワップチェーンは作り直さない。作り直すと、捨ててから次のPresentまでのあいだに子ウィンドウの絵が無くなるため。
         /// バッファの形式はどちらのモニターでも使える組み合わせになる（HDR10の形式はSDRの出力にも使え、浮動小数点の形式はscRGBにも使える）。
-        /// HDRでないモニターに移ったときは、SDRで出力する。
+        /// HDRでないモニターでは、子ウィンドウのままSDRで出力する。
         /// </remarks>
-        private void RecheckOutput(string reason)
+        private void RecheckOutput(string reason, bool force)
         {
             if (_swapChain is null || _hwnd == IntPtr.Zero)
             {
@@ -1395,15 +1728,16 @@ namespace NeeView
             }
 
             var monitor = MonitorFromWindow(_hwnd, MonitorDefaultToNearest);
-            if (monitor == _swapChainMonitor)
+            if (monitor == _swapChainMonitor && !force)
             {
                 return;
             }
 
             var previous = _outputMode;
+            var previousPaperWhite = _paperWhiteNits;
             _swapChainMonitor = monitor;
-            _outputMode = ApplyColorSpace(_swapChain);
-            Write($"output rechecked reason={reason} monitor=0x{monitor.ToInt64():X} out={previous}->{_outputMode} paperWhite={_paperWhiteNits:0.0} peak={_displayPeakNits:0.0} headroom={GetDisplayHeadroomLog2():0.###}");
+            _outputMode = ApplyColorSpace(_swapChain, monitor);
+            Write($"output rechecked reason={reason} monitor=0x{monitor.ToInt64():X} out={previous}->{_outputMode} sdrLinear={_isSdrLinear} paperWhite={previousPaperWhite:0.0}->{_paperWhiteNits:0.0} peak={_displayPeakNits:0.0} headroom={GetDisplayHeadroomLog2():0.###}");
         }
 
         /// <summary>
@@ -1450,29 +1784,56 @@ namespace NeeView
             return Math.Clamp((headroom - min) / (max - min), 0.0f, 1.0f);
         }
 
-        private OutputMode ApplyColorSpace(IDXGISwapChain1 swapChain)
+        /// <summary>
+        /// モニターの今の状態を読み、スワップチェーンの出力の色空間を決める。
+        /// SDRの白の明るさ（_paperWhiteNits）とモニターの最大の明るさ（_displayPeakNits）も決める。
+        /// </summary>
+        /// <remarks>
+        /// HDRかどうかは、DXGIの出力の色空間で決める。スワップチェーンから辿れる出力（GetContainingOutput）は、
+        /// デバイスを作ったときのfactoryが覚えている情報で、WindowsでHDRを切り替えても古いままなので使わない。
+        /// HDRとSDRのモニターが混ざっていても、子ウィンドウのいるモニターだけを見る。
+        /// </remarks>
+        private OutputMode ApplyColorSpace(IDXGISwapChain1 swapChain, IntPtr monitor)
         {
+            _isOutputDirty = false;
+            _isSdrLinear = false;
+
+            var hasState = HdrDisplayEnvironment.TryGetMonitorDisplayState(monitor, out var state, out var stateDetail);
+            var hasOutput = HdrDisplayEnvironment.TryGetOutputDescription(monitor, out var outputDescription);
+            var outputIsHdr = hasOutput
+                ? IsHdrOutputColorSpace(outputDescription.ColorSpace)
+                : hasState ? state.IsHdrEnabled : HdrDisplayEnvironment.GetCurrentProfile().IsAdvancedColorEnabled;
+
+            // HDRの出力では、SDRの白をWindowsの「SDRコンテンツの明るさ」に合わせる。SDRの出力では、1.0がモニターの白になる。
+            _paperWhiteNits = outputIsHdr ? (hasState ? state.SdrWhiteNits : 203.0f) : 80.0f;
+            _displayPeakNits = hasOutput && outputDescription.MaxLuminance > 0.0f ? outputDescription.MaxLuminance : (outputIsHdr ? 1000.0f : 80.0f);
+
+            // 表示経路の情報とDXGIの情報が食い違うときは、切り替えの途中でDXGIが遅れている可能性がある。
+            // 記録する状態を空にしておき、見張り（CheckDisplayState）で何回か決め直す。
+            var isMismatch = hasState && hasOutput && state.IsHdrEnabled != outputIsHdr;
+            if (isMismatch && _outputMismatchCount < MaxOutputMismatchRetries)
+            {
+                _outputMismatchCount++;
+                _outputSignature = null;
+            }
+            else
+            {
+                _outputMismatchCount = 0;
+                _outputSignature = hasState ? state.Signature : null;
+            }
+
+            var stateText = hasState ? state.ToString() : $"unavailable({stateDetail})";
+            var outputText = hasOutput
+                ? $"colorspace={outputDescription.ColorSpace} bits={outputDescription.BitsPerColor} maxNits={outputDescription.MaxLuminance:0.0} minNits={outputDescription.MinLuminance:0.0000} maxFullFrameNits={outputDescription.MaxFullFrameLuminance:0.0}"
+                : "colorspace=unavailable";
+            Write($"output {outputText} state=({stateText}) hdr={outputIsHdr} mismatch={isMismatch}");
+
             try
             {
                 using var swapChain3 = swapChain.QueryInterfaceOrNull<IDXGISwapChain3>();
                 if (swapChain3 is null)
                 {
                     return OutputMode.None;
-                }
-
-                var profile = HdrDisplayEnvironment.GetCurrentProfile();
-                _paperWhiteNits = MathF.Max(profile.PaperWhiteNits, 80.0f);
-                _displayPeakNits = profile.PeakBrightnessNits;
-                var outputIsHdr = profile.IsAdvancedColorEnabled;
-                if (TryGetOutputDescription(swapChain, out var outputDescription))
-                {
-                    outputIsHdr = IsHdrOutputColorSpace(outputDescription.ColorSpace);
-                    if (outputDescription.MaxLuminance > 0.0f)
-                    {
-                        _displayPeakNits = outputDescription.MaxLuminance;
-                    }
-
-                    Write($"output colorspace={outputDescription.ColorSpace} bits={outputDescription.BitsPerColor} maxNits={outputDescription.MaxLuminance:0.0} minNits={outputDescription.MinLuminance:0.0000} maxFullFrameNits={outputDescription.MaxFullFrameLuminance:0.0}");
                 }
 
                 var format = swapChain.Description1.Format;
@@ -1492,7 +1853,10 @@ namespace NeeView
                             }
                             else
                             {
-                                var metadata = CreateHdr10Metadata(profile);
+                                // メタデータの明るさは、今までと同じ決め方（10ビット以上なら1000nits）のままにする。
+                                // モニターが受け取ったメタデータで明るさの合わせ方を変えることがあり、見え方を変えないため。
+                                var metadataPeak = (hasState ? state.BitsPerColorChannel : 10) >= 10 ? 1000.0f : 600.0f;
+                                var metadata = CreateHdr10Metadata(metadataPeak);
                                 swapChain4.SetHDRMetaData(HdrMetadataType.Hdr10, in metadata);
                             }
                         }
@@ -1501,12 +1865,38 @@ namespace NeeView
                     }
                 }
 
-                var scrgb = outputIsHdr ? ColorSpaceType.RgbFullG10NoneP709 : ColorSpaceType.RgbFullG22NoneP709;
-                if ((swapChain3.CheckColorSpaceSupport(scrgb) & SwapChainColorSpaceSupportFlags.Present) != 0)
+                // 浮動小数点のバッファは、HDRでもSDRでもscRGB（線形、1.0がSDRの白）で出す。
+                // SDRのモニターでは、DWMが0〜1の範囲に収めて出す。
+                if (format == Format.R16G16B16A16_Float)
                 {
-                    swapChain3.SetColorSpace1(scrgb);
+                    var scrgb = ColorSpaceType.RgbFullG10NoneP709;
+                    if ((swapChain3.CheckColorSpaceSupport(scrgb) & SwapChainColorSpaceSupportFlags.Present) != 0)
+                    {
+                        swapChain3.SetColorSpace1(scrgb);
+                        ClearHdrMetadata(swapChain4);
+                        if (outputIsHdr)
+                        {
+                            return OutputMode.ScRgb;
+                        }
+
+                        _isSdrLinear = true;
+                        return OutputMode.Sdr;
+                    }
+
+                    Write("colorspace scRGB not supported");
+                    _isSdrLinear = true;
+                    return OutputMode.Sdr;
+                }
+
+                var sdr = ColorSpaceType.RgbFullG22NoneP709;
+                if ((swapChain3.CheckColorSpaceSupport(sdr) & SwapChainColorSpaceSupportFlags.Present) != 0)
+                {
+                    swapChain3.SetColorSpace1(sdr);
                     ClearHdrMetadata(swapChain4);
-                    return outputIsHdr && format == Format.R16G16B16A16_Float ? OutputMode.ScRgb : OutputMode.Sdr;
+                }
+                else
+                {
+                    Write($"colorspace sRGB not supported format={format}");
                 }
             }
             catch (Exception ex)
@@ -1534,36 +1924,6 @@ namespace NeeView
         }
 
         /// <summary>
-        /// スワップチェーンの出力先のモニターの情報を読む。読めなければ false を返す。
-        /// </summary>
-        private static bool TryGetOutputDescription(IDXGISwapChain1 swapChain, out OutputDescription1 description)
-        {
-            description = default;
-
-            try
-            {
-                using var output = swapChain.GetContainingOutput();
-                if (output is null)
-                {
-                    return false;
-                }
-
-                using var output6 = output.QueryInterfaceOrNull<IDXGIOutput6>();
-                if (output6 is null)
-                {
-                    return false;
-                }
-
-                description = output6.Description1;
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        /// <summary>
         /// スワップチェーンの HDR のメタデータを外す。
         /// 外すときは大きさ 0 と null を渡す。HdrMetadataHdr10 の大きさを渡すと E_INVALIDARG で失敗する。
         /// 失敗しても色空間の設定には影響しないので、ここで止める。
@@ -1585,7 +1945,7 @@ namespace NeeView
             }
         }
 
-        private static HdrMetadataHdr10 CreateHdr10Metadata(HdrDisplayEnvironment.HdrDisplayProfile profile)
+        private static HdrMetadataHdr10 CreateHdr10Metadata(float peakNits)
         {
             var metadata = new HdrMetadataHdr10();
 
@@ -1599,10 +1959,10 @@ namespace NeeView
             metadata.WhitePoint[0] = 15635;
             metadata.WhitePoint[1] = 16450;
 
-            metadata.MaxMasteringLuminance = (uint)Math.Clamp((int)Math.Round(profile.PeakBrightnessNits), 400, 4000);
+            metadata.MaxMasteringLuminance = (uint)Math.Clamp((int)Math.Round(peakNits), 400, 4000);
             metadata.MinMasteringLuminance = 50; // 0.005nits（単位は 0.0001nits）
-            metadata.MaxContentLightLevel = (ushort)Math.Clamp((int)Math.Round(profile.PeakBrightnessNits), 400, ushort.MaxValue);
-            metadata.MaxFrameAverageLightLevel = (ushort)Math.Clamp((int)Math.Round(profile.PeakBrightnessNits * 0.5f), 200, ushort.MaxValue);
+            metadata.MaxContentLightLevel = (ushort)Math.Clamp((int)Math.Round(peakNits), 400, ushort.MaxValue);
+            metadata.MaxFrameAverageLightLevel = (ushort)Math.Clamp((int)Math.Round(peakNits * 0.5f), 200, ushort.MaxValue);
 
             return metadata;
         }
@@ -1677,6 +2037,7 @@ PS_INPUT main(uint vertexId : SV_VertexID)
         // シェーダーのソースには ASCII 以外の文字を入れない。
         // 日本語のコメントがあるとコンパイラに渡る長さがずれ、ソースの末尾が切れてコンパイルに失敗する。
         // outputParams.x: 0 None, 1 Sdr, 2 ScRgb, 3 Hdr10 (OutputMode)
+        // outputParams.z: SDRの出力を浮動小数点のバッファ（scRGB、線形）に書くとき1 (_isSdrLinear)
         // outputParams.w: 0 linear float, 1 encoded 8/16bit, 2 Ultra HDR (encoded 8bit + gain map) (HdrViewTexture.Kind)
         private const string PixelShaderSource = @"
 Texture2D baseTexture : register(t0);
@@ -1709,6 +2070,13 @@ float3 SrgbToLinear(float3 c)
     float3 low = c / 12.92;
     float3 high = pow((c + 0.055) / 1.055, 2.4);
     return lerp(low, high, step(0.04045, c));
+}
+
+float3 LinearToSrgb(float3 c)
+{
+    float3 low = c * 12.92;
+    float3 high = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    return lerp(low, high, step(0.0031308, c));
 }
 
 // Tone curve of the embedded ICC profile (one table per channel in r, g, b).
@@ -1830,15 +2198,16 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         return float4(outputLinear * (paperWhiteNits / 80.0), 1.0);
     }
 
-    // SDR output: compress highlights above SDR white, then gamma-encode.
-    outputLinear = max(outputLinear, 0.0);
-    float peak = max(outputLinear.r, max(outputLinear.g, outputLinear.b));
-    if (peak > 1.0)
+    // SDR output: clip to SDR white (the same as WPF does).
+    // outputParams.z: 1 when the buffer is float (scRGB, linear), 0 when it is sRGB encoded.
+    // Encode with the inverse of SrgbToLinear, so SDR images come out unchanged.
+    outputLinear = saturate(outputLinear);
+    if (outputParams.z > 0.5)
     {
-        outputLinear = outputLinear / (1.0 + outputLinear);
+        return float4(outputLinear, 1.0);
     }
 
-    return float4(pow(saturate(outputLinear), 1.0 / 2.2), 1.0);
+    return float4(LinearToSrgb(outputLinear), 1.0);
 }";
 
         #endregion
@@ -1955,10 +2324,18 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         private int _version;
         private long _clock;
 
+        // デバイスが使えなくなったことに作業用のスレッドが気づいたとき true。SetDeviceで新しいデバイスを渡すまで、テクスチャを作らない。
+        private bool _isDeviceLost;
+
         /// <summary>
         /// テクスチャができたときに、作業用のスレッドから呼ばれる。
         /// </summary>
         public event Action? Uploaded;
+
+        /// <summary>
+        /// テクスチャを作っている途中で、デバイスが使えなくなっていることに気づいたときに、作業用のスレッドから呼ばれる。
+        /// </summary>
+        public event Action? DeviceLost;
 
         /// <summary>
         /// テクスチャを作るデバイス。null のあいだは作らない。
@@ -1967,7 +2344,14 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         {
             lock (_lock)
             {
+                if (!ReferenceEquals(_device, device))
+                {
+                    // 前のデバイスで作っている途中のテクスチャは、できても使わない。
+                    _version++;
+                }
+
                 _device = device;
+                _isDeviceLost = false;
             }
         }
 
@@ -2184,17 +2568,19 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                     entry = _queue.First.Value;
                     _queue.RemoveFirst();
                     entry.IsQueued = false;
-                    if (!entry.Bitmap.TryGetTarget(out bitmap) || _device is null)
+                    if (!entry.Bitmap.TryGetTarget(out bitmap) || _device is null || _isDeviceLost)
                     {
                         continue;
                     }
 
+                    // 作っているあいだにUIスレッドがデバイスを捨てても使い続けられるよう、自分用の参照を持つ。
                     entry.IsUploading = true;
-                    device = _device;
+                    device = _device.QueryInterface<ID3D11Device>();
                     version = _version;
                 }
 
                 HdrViewTexture? texture = null;
+                var deviceLost = false;
                 var start = HdrPerfLog.Now;
                 try
                 {
@@ -2202,13 +2588,26 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 }
                 catch (Exception ex)
                 {
-                    HdrPerfLog.WriteTagged("HDRTEX", $"upload failed label={entry.Label} {ex.GetType().Name}: {ex.Message}");
+                    deviceLost = IsDeviceRemoved(device);
+                    HdrPerfLog.WriteTagged("HDRTEX", $"upload failed label={entry.Label} deviceLost={deviceLost} {ex.GetType().Name}: {ex.Message}");
+                }
+                finally
+                {
+                    device.Dispose();
                 }
 
                 lock (_lock)
                 {
                     entry.IsUploading = false;
-                    if (texture is null)
+                    if (deviceLost)
+                    {
+                        // 画像が悪いわけではないので、作れなかった印は付けない。新しいデバイスで作り直す。
+                        if (version == _version)
+                        {
+                            _isDeviceLost = true;
+                        }
+                    }
+                    else if (texture is null)
                     {
                         entry.IsFailed = true;
                     }
@@ -2230,7 +2629,29 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                     HdrPerfLog.WriteTagged("HDRTEX", $"upload source={entry.Source} label={entry.Label} kind={texture.Kind} gain={texture.GainChannels} size={texture.Width}x{texture.Height} bytes={texture.Bytes / (1024 * 1024)}MB elapsed={HdrPerfLog.Since(start):0.0} sinceRequest={HdrPerfLog.Since(entry.RequestedAt):0.0}");
                 }
 
-                Uploaded?.Invoke();
+                if (deviceLost)
+                {
+                    DeviceLost?.Invoke();
+                }
+                else
+                {
+                    Uploaded?.Invoke();
+                }
+            }
+        }
+
+        /// <summary>
+        /// デバイスが使えなくなっているか（GPUのリセット、ドライバーの更新など）。
+        /// </summary>
+        public static bool IsDeviceRemoved(ID3D11Device device)
+        {
+            try
+            {
+                return device.DeviceRemovedReason.Failure;
+            }
+            catch
+            {
+                return true;
             }
         }
 

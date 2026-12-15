@@ -139,6 +139,25 @@ namespace NeeView
         }
 
         /// <summary>
+        /// デバイスが使えなくなった（DXGI_ERROR_DEVICE_REMOVED など）ことを知らせる。
+        /// それが今の共有のデバイスなら捨て、次に借りるときに新しいデバイスを作る。
+        /// 借りている数は変えないので、借りていた人は今までどおり Release を呼ぶ。
+        /// </summary>
+        public static void ReportLost(ID3D11Device device)
+        {
+            lock (_lock)
+            {
+                if (!ReferenceEquals(_device, device))
+                {
+                    return;
+                }
+
+                DisposeDevice();
+                Trace.WriteLine("HDR: Discarded the shared device because it was removed.");
+            }
+        }
+
+        /// <summary>
         /// 共有のデバイスが無ければ作る。_lock の中で呼ぶ。
         /// </summary>
         private static bool TryEnsureDevice()

@@ -266,17 +266,66 @@ namespace NeeView
         private static bool TryGetSdrWhiteLevelNits(out float nits, out string detail)
         {
             nits = DefaultSdrWhiteNits;
+            var hwnd = GetTargetWindowHandle();
+            if (hwnd == IntPtr.Zero)
+            {
+                detail = "no-window";
+                return false;
+            }
+
+            const uint monitorDefaultToNearest = 2;
+            var monitor = NativeMonitorFromWindow(hwnd, monitorDefaultToNearest);
+            if (!TryGetMonitorDisplayState(monitor, out var state, out detail))
+            {
+                return false;
+            }
+
+            if (state.SdrWhiteLevel == 0)
+            {
+                detail = $"{state.DeviceName} white-level unavailable ({detail})";
+                return false;
+            }
+
+            nits = state.SdrWhiteNits;
+            detail = $"{state.DeviceName} level={state.SdrWhiteLevel} nits={nits:0.0}";
+            return true;
+        }
+
+        /// <summary>
+        /// 1台のモニターの表示の状態。Windowsの設定（HDRの切り替え、SDRコンテンツの明るさ）が変わったかを見分けるのに使う。
+        /// </summary>
+        /// <param name="DeviceName">GDIのデバイス名（\\.\DISPLAY1など）</param>
+        /// <param name="AdvancedColorValue">DISPLAYCONFIG_GET_ADVANCED_COLOR_INFOのビットの値</param>
+        /// <param name="BitsPerColorChannel">色のチャンネルごとのビット数</param>
+        /// <param name="SdrWhiteLevel">SDRの白の明るさ（1000で80nits）。読めなければ0</param>
+        public readonly record struct MonitorDisplayState(string DeviceName, uint AdvancedColorValue, int BitsPerColorChannel, uint SdrWhiteLevel)
+        {
+            public bool IsAdvancedColorSupported => (AdvancedColorValue & (1u << 0)) != 0;
+
+            /// <summary>
+            /// HDRが有効か。Windows 11の自動カラー管理（ACM）だけが有効なときも「advanced color」が有効になるので、
+            /// その印（wideColorEnforced）が付いていれば HDR ではないとみなす。
+            /// </summary>
+            public bool IsHdrEnabled => (AdvancedColorValue & (1u << 1)) != 0 && (AdvancedColorValue & (1u << 2)) == 0;
+
+            public float SdrWhiteNits => SdrWhiteLevel == 0 ? DefaultSdrWhiteNits : Math.Clamp(SdrWhiteLevel / 1000.0f * 80.0f, 80.0f, 480.0f);
+
+            /// <summary>
+            /// 変わったかを比べるための文字列。
+            /// </summary>
+            public string Signature => $"{DeviceName}|0x{AdvancedColorValue:X}|{BitsPerColorChannel}|{SdrWhiteLevel}";
+
+            public override string ToString() => $"{DeviceName} advancedColor=0x{AdvancedColorValue:X} hdr={IsHdrEnabled} bpc={BitsPerColorChannel} sdrWhite={SdrWhiteLevel}({SdrWhiteNits:0.0}nits)";
+        }
+
+        /// <summary>
+        /// モニターの表示の状態を、表示経路（QueryDisplayConfig）から読む。どのスレッドから呼んでもよい。
+        /// </summary>
+        public static bool TryGetMonitorDisplayState(IntPtr monitor, out MonitorDisplayState state, out string detail)
+        {
+            state = default;
             try
             {
-                var hwnd = GetTargetWindowHandle();
-                if (hwnd == IntPtr.Zero)
-                {
-                    detail = "no-window";
-                    return false;
-                }
-
-                const uint monitorDefaultToNearest = 2;
-                var monitor = NativeMonitorFromWindow(hwnd, monitorDefaultToNearest);
                 var monitorInfo = new MonitorInfoEx() { Size = (uint)Marshal.SizeOf<MonitorInfoEx>() };
                 if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref monitorInfo))
                 {
@@ -319,28 +368,40 @@ namespace NeeView
                         continue;
                     }
 
+                    var target = paths[i].TargetInfo;
+                    var colorInfo = new DisplayConfigGetAdvancedColorInfo()
+                    {
+                        Header = new DisplayConfigDeviceInfoHeader()
+                        {
+                            Type = DisplayConfigDeviceInfoGetAdvancedColorInfo,
+                            Size = (uint)Marshal.SizeOf<DisplayConfigGetAdvancedColorInfo>(),
+                            AdapterId = target.AdapterId,
+                            Id = target.Id,
+                        },
+                    };
+
+                    var colorResult = DisplayConfigGetDeviceInfo(ref colorInfo);
+
                     var whiteLevel = new DisplayConfigSdrWhiteLevel()
                     {
                         Header = new DisplayConfigDeviceInfoHeader()
                         {
                             Type = DisplayConfigDeviceInfoGetSdrWhiteLevel,
                             Size = (uint)Marshal.SizeOf<DisplayConfigSdrWhiteLevel>(),
-                            AdapterId = paths[i].TargetInfo.AdapterId,
-                            Id = paths[i].TargetInfo.Id,
+                            AdapterId = target.AdapterId,
+                            Id = target.Id,
                         },
                     };
 
-                    result = DisplayConfigGetDeviceInfo(ref whiteLevel);
-                    if (result != ErrorSuccess || whiteLevel.SdrWhiteLevel == 0)
-                    {
-                        detail = $"{monitorInfo.DeviceName} white-level result={result} value={whiteLevel.SdrWhiteLevel}";
-                        return false;
-                    }
+                    var whiteResult = DisplayConfigGetDeviceInfo(ref whiteLevel);
 
-                    // Windowsの設定の範囲は80〜480nits。
-                    nits = Math.Clamp(whiteLevel.SdrWhiteLevel / 1000.0f * 80.0f, 80.0f, 480.0f);
-                    detail = $"{monitorInfo.DeviceName} level={whiteLevel.SdrWhiteLevel} nits={nits:0.0}";
-                    return true;
+                    state = new MonitorDisplayState(
+                        monitorInfo.DeviceName,
+                        colorResult == ErrorSuccess ? colorInfo.Value : 0u,
+                        colorResult == ErrorSuccess ? (int)colorInfo.BitsPerColorChannel : 8,
+                        whiteResult == ErrorSuccess ? whiteLevel.SdrWhiteLevel : 0u);
+                    detail = $"colorResult={colorResult} whiteResult={whiteResult}";
+                    return colorResult == ErrorSuccess;
                 }
 
                 detail = $"{monitorInfo.DeviceName} path-not-found";
@@ -349,6 +410,66 @@ namespace NeeView
             catch (Exception ex)
             {
                 detail = $"error {ex.GetType().Name}: {ex.Message}";
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// モニターのDXGIの出力の情報（色空間、最大の明るさ）を読む。
+        /// DXGIのfactoryは作ったときの出力の情報を覚えていて、WindowsでHDRを切り替えても古いままになる。
+        /// そのため、読むたびに新しいfactoryを作る。
+        /// </summary>
+        public static bool TryGetOutputDescription(IntPtr monitor, out OutputDescription1 description)
+        {
+            description = default;
+            if (monitor == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            try
+            {
+                using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory6>();
+                for (uint adapterIndex = 0; ; adapterIndex++)
+                {
+                    var adapterResult = factory.EnumAdapters1(adapterIndex, out IDXGIAdapter1 adapter);
+                    if (adapterResult.Failure || adapter is null)
+                    {
+                        return false;
+                    }
+
+                    using (adapter)
+                    {
+                        for (uint outputIndex = 0; ; outputIndex++)
+                        {
+                            var outputResult = adapter.EnumOutputs(outputIndex, out IDXGIOutput output);
+                            if (outputResult.Failure || output is null)
+                            {
+                                break;
+                            }
+
+                            using (output)
+                            {
+                                if (output.Description.Monitor != monitor)
+                                {
+                                    continue;
+                                }
+
+                                using var output6 = output.QueryInterfaceOrNull<IDXGIOutput6>();
+                                if (output6 is null)
+                                {
+                                    return false;
+                                }
+
+                                description = output6.Description1;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
                 return false;
             }
         }
@@ -497,52 +618,16 @@ namespace NeeView
                     return false;
                 }
 
-                using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory6>();
-                for (uint adapterIndex = 0; ; adapterIndex++)
+                if (!TryGetOutputDescription(monitor, out var description1))
                 {
-                    var adapterResult = factory.EnumAdapters1(adapterIndex, out IDXGIAdapter1 adapter);
-                    if (adapterResult.Failure || adapter is null)
-                    {
-                        break;
-                    }
-
-                    using (adapter)
-                    {
-                        for (uint outputIndex = 0; ; outputIndex++)
-                        {
-                            var outputResult = adapter.EnumOutputs(outputIndex, out IDXGIOutput output);
-                            if (outputResult.Failure || output is null)
-                            {
-                                break;
-                            }
-
-                            using (output)
-                            {
-                                var outputDescription = output.Description;
-                                if (outputDescription.Monitor != monitor)
-                                {
-                                    continue;
-                                }
-
-                                using var output6 = output.QueryInterfaceOrNull<IDXGIOutput6>();
-                                if (output6 is null)
-                                {
-                                    detail = "DXGI monitor matched but IDXGIOutput6 is unavailable";
-                                    return false;
-                                }
-
-                                var description1 = output6.Description1;
-                                bitsPerColorChannel = (int)Math.Max(description1.BitsPerColor, 8u);
-                                isEnabled = IsHdrOutputColorSpace(description1.ColorSpace);
-                                detail = $"DXGI monitor profile: colorspace={description1.ColorSpace}, bits={description1.BitsPerColor}, maxNits={description1.MaxLuminance:0.0}, minNits={description1.MinLuminance:0.0000}";
-                                return true;
-                            }
-                        }
-                    }
+                    detail = "DXGI monitor profile unavailable: matching output was not found";
+                    return false;
                 }
 
-                detail = "DXGI monitor profile unavailable: matching output was not found";
-                return false;
+                bitsPerColorChannel = (int)Math.Max(description1.BitsPerColor, 8u);
+                isEnabled = IsHdrOutputColorSpace(description1.ColorSpace);
+                detail = $"DXGI monitor profile: colorspace={description1.ColorSpace}, bits={description1.BitsPerColor}, maxNits={description1.MaxLuminance:0.0}, minNits={description1.MinLuminance:0.0000}";
+                return true;
             }
             catch (Exception ex)
             {
