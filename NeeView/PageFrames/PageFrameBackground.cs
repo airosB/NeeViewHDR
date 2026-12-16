@@ -65,6 +65,11 @@ namespace NeeView.PageFrames
         public Brush Bg1Brush => _bg1.Background;
         public Brush Bg2Brush => _bg2.Background;
 
+        /// <summary>
+        /// Bg1Brush か Bg2Brush が変わったときに呼ばれる。
+        /// </summary>
+        public event EventHandler? BackgroundChanged;
+
 
         private void Update()
         {
@@ -74,11 +79,13 @@ namespace NeeView.PageFrames
         private void UpdateBackground1()
         {
             _bg1.Background = _canvasBrush.BackgroundBrush;
+            BackgroundChanged?.Invoke(this, EventArgs.Empty);
         }
 
         private void UpdateBackground2()
         {
             _bg2.Background = _canvasBrush.BackgroundFrontBrush;
+            BackgroundChanged?.Invoke(this, EventArgs.Empty);
         }
 
         protected virtual void Dispose(bool disposing)

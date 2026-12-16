@@ -277,6 +277,19 @@ namespace NeeView
             return true;
         }
 
+        /// <summary>
+        /// 透過画像の下に敷くページの背景を、子ウィンドウから見た位置とともに返す。透過の無い画像では無し。
+        /// </summary>
+        internal HdrViewPageBackground GetPageBackground(Visual presenter, Vector dpiScale)
+        {
+            if (_disposed || !HasAlpha || PageBackgroundElement is not { } element)
+            {
+                return HdrViewPageBackground.None;
+            }
+
+            return HdrViewBackground.CreatePage(element, presenter, dpiScale);
+        }
+
         public void NotifyRenderTransformChanged()
         {
             RequestRender("item-transform");

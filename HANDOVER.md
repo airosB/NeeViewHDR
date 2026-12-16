@@ -21,7 +21,7 @@
    - コードのコメントは自然な日本語にする（依頼者の CLAUDE.md の方針）。
    - 依頼者のモニター（INNOCN GA32V1M、mini-LED。HDR 表示中はローカルディミングを完全には切れない）では、「次の画像が暗く出てから安定する」見え方がある。`HDROUT` で PC の出力の明るさが最初から一定なら、モニター側の反応として追わない。
 4. 次の作業（依頼者に優先順位を確認してから始める。決まらなければ上から）
-   1. 背景。市松模様、カスタム（画像）の背景、透過画像の下のページの背景（`PageBackgroundSource`）。いまは単色以外は黒で代わりに塗っている（`HdrViewPresenter.GetBackgroundColor`）。透過画像は表示エリアの背景色と合成している。
+   1. 背景の実機確認。2026-12-16 に、市松模様、カスタム（画像）の背景、透過画像の下のページの背景（`PageBackgroundSource`）を子ウィンドウで描くようにした（下の「背景」）。ビルドとシェーダーのコンパイル（`fxc`）までは確かめたが、実機ではまだ見ていない。確かめること: 背景の種類ごと（黒、白、自動、チェック、チェック（暗）、カスタムの単色、カスタムの画像のタイル・Fill・Uniform・UniformToFill）に、HDR 表示のオンとオフで見え方がそろうか。透過画像の下のページの背景（単色、格子模様）がズームや回転に付いてくるか。表示エリアの別ウィンドウ化、DPI の変化、スライダーなどを自動で隠さないとき（表示エリアの余白、`MainViewMargin`）に、模様の位置がずれないか。
    2. 片付け（残り）。`PageFrameContainer` の切り替え用の差し替え先 `_transitionContentControl`（新しい中身を不透明度 0 で重ねておき、読み込みの 120ms 後に入れ替える）は、旧方式のときにこのフォークで足したもので、upstream には無い。HDR 表示では使っていない（`AttachContent` と `EndContentTransition` の HDR の分岐）。SDR でも要らなければ、差し替え先ごと外して upstream と同じ入れ替え方に戻せる。外すなら、HDR 表示のオフでページ送り（フェードあり・なし）、パノラマ、ブックの切り替えを実機で確かめる。
       - 2026-12-16 に済んだもの: CPU の合成（`UltraHdrImageProcessor.TryCreateHdrBitmap` と、それだけが使うキャッシュ、`BitmapPictureSource` の `_cachedHdrBitmap` など）、`Extract-HdrTimeline.ps1` の出なくなったタグ、`PageFrameContainer.FadeIn` / `FadeOut` の HDR の分岐（HDR 表示では呼ばれないため）。`SetStable` と `AttachContent` / `EndContentTransition` の HDR の分岐は今の仕組みでも要るので残し、理由を下の「ページの表示まわりの HDR の分岐」に書いた。
 5. ビルド
@@ -36,7 +36,7 @@
    - 依頼者はデータを取るのに時間がかかる。1 回の確認でなるべく多く判断できるよう、必要なログやスイッチを先に入れてから頼む。見てほしいことは具体的に書く。
 7. ログの見方
    - `HDROUT: ... frame present=<DWM が出した時刻> nits=[...]`: DWM が送った絵の、ウィンドウ中央の縦の線上の 5 点（上から 10%、30%、50%、70%、90%）の明るさ。変わったときだけ出る。ページ移動（`HDRPERF: ... move next=`）から `HDRVIEW: present` までに、値が下がった行が無いこと。黒なら 4 前後（NeeView の背景）、前の画像の SDR 版が見えたなら元の値の 2〜5 割になる。
-   - `HDRVIEW: present gen= reason= items=[...] out= size= texture= render= present= hr=`、`hold ... pending=[...]`、`mode hidden|visible reason=`、`window hidden`、`covering on|off`、`hide wpf-ready`。
+   - `HDRVIEW: present gen= reason= items=[...] out= size= bg= texture= render= present= hr=`（`bg=` は表示エリアの背景の上の層の種類、`HdrViewBackgroundKind`）、`background image failed`、`hold ... pending=[...]`、`mode hidden|visible reason=`、`window hidden`、`covering on|off`、`hide wpf-ready`。
    - `HDRVIEW: swapchain created|resized`、`output colorspace= ... state=(...) hdr= mismatch=`、`output rechecked reason= out=前->後 paperWhite=前->後`、`display message`、`display state changed`、`window reparent`、`device lost`、`device recreated`。
    - `HDRTEX: upload source=prefetch|demand ...`、`upload failed ... deviceLost=`、`evict reason=dead|lru`。
    - `HDRWIN: settext handled`。ページ送りのあいだに `visible-removed` が出たら、タイトルの対策が効いていない。
@@ -81,6 +81,13 @@
 - 色空間を決め直すきっかけ: 子ウィンドウのいるモニターが変わった（親の `WM_WINDOWPOSCHANGED`）、`WM_DISPLAYCHANGE`、1000ms ごとの見張り（`OnWatch`）でモニターの表示の状態（HDR の状態、SDR の白）が変わった。SDR コンテンツの明るさのスライダーでは `WM_SETTINGCHANGE` が来ないので、見張りで拾っている。
 - デバイスの消失（`Present` の失敗、描画中の例外、`ResizeBuffers` の失敗、テクスチャを作るスレッドの失敗、見張り）に気づいたら、テクスチャ、シェーダー、デバイスを作り直す（`RecoverDevice`）。前のスワップチェーンは、新しいデバイスで次の絵を描く直前まで残す。
 
+### 背景（`HdrViewBackground`）
+- 表示エリアの背景（`PageFrameBackground`）は、下の単色（`Bg1Brush`）と、その上に重ねる模様か画像（`Bg2Brush`）の 2 層になっている。子ウィンドウは、画像を描く前に背景だけを子ウィンドウ全体に描く（シェーダーの `flags.w`）。設定の種類（`BackgroundType`）ではなく、付いているブラシを読み取って決める（`HdrViewBackground.CreateArea`）。読み取れるのは単色、市松模様（`CheckBrushes.xaml` と `CanvasBackgroundSource.CreateCheckerBrush` の作り）、画像（`BrushSource.CreateFrontBrush` の作り）。それ以外のブラシは描かず、下の単色だけになる。
+- 模様と画像の位置は、背景の要素（`PageFrameBackground`）の左上を基準に、子ウィンドウから見たデバイスピクセルで求める。背景の要素は `MainViewPanel` 全体を覆い、子ウィンドウは余白（`MainViewMargin`）の内側にいるので、両者の左上はずれることがある。表示エリアの市松模様とタイルの画像は、ブラシの `Transform`（DPI に合わせた倍率）で画面の 1 画素に合わせてあるので、子ウィンドウでもデバイスピクセルで描く。タイルの画像が画面の 1 画素に 1 画素で対応するときは補間しないで読む。
+- 背景の画像は、ページの画像と同じテクスチャの置き場所で作る。作業用のスレッドで読むので凍結された画像が要り、`CanvasBackgroundSource.UpdateBackgroundBrush` で上の層のブラシを凍結する（`Clone()` は中の画像も凍結されていない複製にするため）。テクスチャができるまでは前の絵を出したまま待つ（`hold ... pending=[texture:background]`）。作れなかったときは、画像を描かずに下の単色だけで描く。
+- 透過画像は、シェーダーの中で、その画素の位置の背景の色を求めて合成する（`UnderImage`）。ページの背景（`PageBackgroundSource`）は、WPF が画像の後ろに敷いている四角（`ImageContentControl.PageBackgroundElement`、`Margin` 1）の 3 隅から位置を求めるので、ズームや回転に付いてくる。格子模様の 1 マスは、その四角の幅と高さに対する割合で持つ。重ね方は WPF と同じで、表示エリアの背景、ページの背景、画像の順に sRGB の値のまま混ぜる（プロファイル付きと浮動小数点の画像は、今までどおり線形の値で混ぜる）。
+- 描き直しのきっかけ: `PageFrameBackground.BackgroundChanged`（背景のブラシの差し替え。ブラシの差し替えではレイアウトが変わらないため）、ページの背景の設定（`PageBackgroundColor`、`IsPageBackgroundChecker`）の変化。
+
 ### ページの表示まわりの HDR の分岐
 - `PageFrameContext.IsReadyToPageMove`: HDR 表示では常に有効（読み込み前に次のコンテナが選ばれ、読み込み中の画面が見えたため）。読み込み中の画面にファイル名と進捗が出なくなる。パノラマでは無効。
 - `PageFrameBox`: HDR 表示ではフェードをやめてすぐ切り替える。パノラマでないときは選択中以外のコンテナを隠す（`KeepOnlyContainerVisible`。子ウィンドウは表示されているコンテナの中身をすべて描こうとするため）。パノラマではすべて表示する（`UpdateContainerVisibilityInHdr`）。HDR 表示を切り替えたときもコンテナの表示を合わせる（`UpdateContainerVisibilityForHdr`）。
@@ -106,6 +113,7 @@
 - 2 台のモニターにまたがっているあいだは、ウィンドウの中央が無いほうのモニターでは SDR の白が合わない（1 枚の絵なので描き分けられない）。
 - HDR 表示のオフで、高速で画像を切り替えた直後は、読み込みを待つぶん子ウィンドウを隠すのが遅れる（`load=` の中央値 200ms）。そのあいだは HDR の絵が出たまま。
 - 3 チャンネルのゲインマップは 1 画素 4 バイト（BGRA）で持つ（GPU に 8 ビット 3 チャンネルの形式が無い）。
+- 背景の画像は、元の大きさのテクスチャを線形補間で読む（ミップマップは無い）。大きい画像を Uniform などで大きく縮めると、WPF の描き方と細部の見え方が違う可能性がある。確かめていない。ブラシの `Transform` は拡大縮小と平行移動だけを見る。ブラシの `Opacity` と、`Bg1Brush` の不透明度は見ない。
 - 表示の余裕を超える明るさは、モニター側で頭打ちになる（なめらかに丸める処理は無い）。
 - 対象外: ICC の `cicp` タグ、ISO 21496-1 のメタデータ、`BaseRenditionIsHDR=True`（ログだけ出す）、ゲインマップの縦横比が元の画像と違うとき（EXIF の回転。ログだけ出す）。
 - `ColorConvertedBitmap` の変換が、WPF のデコード時の変換と同じ見た目になるかは確かめていない。

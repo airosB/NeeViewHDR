@@ -50,6 +50,7 @@ namespace NeeView
                     background.HorizontalAlignment = HorizontalAlignment.Stretch;
                     background.VerticalAlignment = VerticalAlignment.Stretch;
                     grid.Children.Add(background);
+                    PageBackgroundElement = background;
                 }
             }
 
@@ -68,6 +69,11 @@ namespace NeeView
 
 
         public ImageSource ImageSource => _imageSource;
+
+        /// <summary>
+        /// 透過画像の下に敷くページの背景。透過の無い画像では null。
+        /// </summary>
+        protected Rectangle? PageBackgroundElement { get; private set; }
 
 
         /// <summary>

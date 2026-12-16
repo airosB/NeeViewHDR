@@ -43,7 +43,7 @@ namespace NeeView
             this.MainViewPanel.Children.Insert(0, _background);
 
             // HDR 表示用の子ウィンドウ。表示エリア全体を覆い、ページ送りでは作り直さない。
-            _hdrViewPresenter = new HdrViewPresenter(this.SocketView, () => _background.Bg1Brush);
+            _hdrViewPresenter = new HdrViewPresenter(this.SocketView, _background);
             this.View.Children.Add(_hdrViewPresenter);
 
             _commandMenu = new CommandMenuAdapter(this.CommandContextMenu);

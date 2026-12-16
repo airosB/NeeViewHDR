@@ -182,7 +182,24 @@ namespace NeeView
         public void UpdateBackgroundBrush()
         {
             BackgroundBrush = CreateBackgroundBrush();
-            BackgroundFrontBrush = CreateBackgroundFrontBrush(_contentCanvas.Dpi);
+            BackgroundFrontBrush = Freeze(CreateBackgroundFrontBrush(_contentCanvas.Dpi));
+        }
+
+        /// <summary>
+        /// ブラシを凍結する。
+        /// </summary>
+        /// <remarks>
+        /// Clone() は中の画像も凍結されていない複製にするので、凍結し直す。
+        /// HDR 表示の子ウィンドウ（HdrViewPresenter）は、背景の画像を作業用のスレッドで読んでテクスチャにするため、凍結された画像が要る。
+        /// </remarks>
+        private static Brush? Freeze(Brush? brush)
+        {
+            if (brush is not null && !brush.IsFrozen && brush.CanFreeze)
+            {
+                brush.Freeze();
+            }
+
+            return brush;
         }
 
         private void UpdateCustomBackgroundBrush()

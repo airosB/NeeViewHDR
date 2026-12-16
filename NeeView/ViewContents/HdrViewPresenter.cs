@@ -1,4 +1,5 @@
 using NeeLaboratory.ComponentModel;
+using NeeView.PageFrames;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -39,7 +40,7 @@ namespace NeeView
         private const int MaxSwapChainDimension = 16384;
 
         private readonly FrameworkElement _scanRoot;
-        private readonly Func<Brush?> _backgroundProvider;
+        private readonly PageFrameBackground _background;
         private readonly HdrViewTextureCache _textureCache = new();
         private readonly List<IDisposable> _subscriptions = new();
 
@@ -84,6 +85,8 @@ namespace NeeView
         private ID3D11Buffer? _constantBuffer;
         private ID3D11SamplerState? _linearSampler;
         private ID3D11SamplerState? _pointSampler;
+        private ID3D11SamplerState? _linearWrapSampler;
+        private ID3D11SamplerState? _pointWrapSampler;
         private ID3D11RasterizerState? _rasterizerState;
 
         private OutputMode _outputMode = OutputMode.None;
@@ -99,6 +102,9 @@ namespace NeeView
         private string? _lastDescription;
         private string? _lastItemIds;
         private string? _lastHoldDescription;
+
+        // 背景の画像のテクスチャを作れなかった画像。ログを1回だけ出すために持つ。
+        private BitmapSource? _failedBackgroundImage;
         private long _generation;
         private bool _disposed;
         private bool _isCovering;
@@ -143,13 +149,30 @@ namespace NeeView
             public Vector4 GainOffsetHdr;
 
             // xは最近傍で拡大するとき1、yは透過のある画像のとき1、zはプロファイルのトーンカーブの表を使うとき1。
+            // wは背景だけを描くとき1。
             public Vector4 Flags;
-            public Vector4 BackgroundSrgb;
 
             // 画像の線形RGBから出力の線形RGB（HDR10ならBT.2020、ほかはBT.709）への行列の3行。
             public Vector4 ToOutput0;
             public Vector4 ToOutput1;
             public Vector4 ToOutput2;
+
+            // 表示エリアの背景（HdrViewAreaBackground）。色はsRGBの値で、wは不透明度。
+            // AreaParamsのxは種類（HdrViewBackgroundKind）、yは背景の画像を補間しないで読むとき1、zは背景の画像が線形の浮動小数点のとき1。
+            // AreaRectのxyは模様か画像の始まる位置、zwは1マスか画像1枚の大きさ（どちらもデバイスピクセル）。
+            public Vector4 AreaBack;
+            public Vector4 AreaParams;
+            public Vector4 AreaColor0;
+            public Vector4 AreaColor1;
+            public Vector4 AreaRect;
+
+            // ページの背景（HdrViewPageBackground）。PageParamsのxは種類、yzは市松模様の1マスの大きさ（ページの背景の幅と高さに対する割合）。
+            // PageMapOriginとPageMapAxisYは、子ウィンドウ内の位置からページの背景の中の位置（0〜1）への対応（MapOrigin、MapAxisYと同じ形）。
+            public Vector4 PageParams;
+            public Vector4 PageColor0;
+            public Vector4 PageColor1;
+            public Vector4 PageMapOrigin;
+            public Vector4 PageMapAxisY;
         }
 
         // BT.709の線形RGBからBT.2020の線形RGBへの行列（ITU-R BT.2087）。
@@ -167,12 +190,12 @@ namespace NeeView
             0.0f, 0.0f, 1.0f,
         };
 
-        private readonly record struct SceneItem(HdrViewImageContentControl Control, HdrViewItemGeometry Geometry);
+        private readonly record struct SceneItem(HdrViewImageContentControl Control, HdrViewItemGeometry Geometry, HdrViewPageBackground PageBackground);
 
-        public HdrViewPresenter(FrameworkElement scanRoot, Func<Brush?> backgroundProvider)
+        public HdrViewPresenter(FrameworkElement scanRoot, PageFrameBackground background)
         {
             _scanRoot = scanRoot;
-            _backgroundProvider = backgroundProvider;
+            _background = background;
 
             // マウスとキーボードの操作は、下にある WPF の要素で受け取る。
             Focusable = false;
@@ -185,6 +208,9 @@ namespace NeeView
             PresentationSource.AddSourceChangedHandler(this, Presenter_SourceChanged);
             _textureCache.Uploaded += TextureCache_Uploaded;
             _textureCache.DeviceLost += TextureCache_DeviceLost;
+            _background.BackgroundChanged += Background_BackgroundChanged;
+            _subscriptions.Add(Config.Current.Background.SubscribePropertyChanged(nameof(BackgroundConfig.PageBackgroundColor), (s, e) => RequestRender("page-background")));
+            _subscriptions.Add(Config.Current.Background.SubscribePropertyChanged(nameof(BackgroundConfig.IsPageBackgroundChecker), (s, e) => RequestRender("page-background")));
             _subscriptions.Add(Config.Current.ImageEffect.SubscribePropertyChanged(nameof(ImageEffectConfig.IsEnabled), (s, e) => RequestRender("effect-changed")));
             _subscriptions.Add(Config.Current.Image.Standard.SubscribePropertyChanged(nameof(ImageStandardConfig.IsHdrDisplayEnabled), (s, e) => RequestRender("hdr-toggle")));
         }
@@ -876,6 +902,7 @@ namespace NeeView
                 _subscriptions.Clear();
                 _textureCache.Uploaded -= TextureCache_Uploaded;
                 _textureCache.DeviceLost -= TextureCache_DeviceLost;
+                _background.BackgroundChanged -= Background_BackgroundChanged;
                 StopRendering();
                 StopWatch();
                 _coverToken++;
@@ -932,6 +959,10 @@ namespace NeeView
             _linearSampler = null;
             _pointSampler?.Dispose();
             _pointSampler = null;
+            _linearWrapSampler?.Dispose();
+            _linearWrapSampler = null;
+            _pointWrapSampler?.Dispose();
+            _pointWrapSampler = null;
             _rasterizerState?.Dispose();
             _rasterizerState = null;
         }
@@ -1154,6 +1185,17 @@ namespace NeeView
             });
         }
 
+        private void Background_BackgroundChanged(object? sender, EventArgs e)
+        {
+            // 背景の画像は、描くときを待たずに作り始める。
+            if (IsPresenterModeActive && _background.Bg2Brush is ImageBrush { ImageSource: BitmapSource image } && image.IsFrozen)
+            {
+                RequestTexture(image, null, "background");
+            }
+
+            RequestRender("background");
+        }
+
         #endregion
 
         #region 描き直しの要求
@@ -1314,7 +1356,7 @@ namespace NeeView
             {
                 if (item.TryGetGeometry(this, stopAt, dpiScale, out var geometry))
                 {
-                    scene.Add(new SceneItem(item, geometry));
+                    scene.Add(new SceneItem(item, geometry, item.GetPageBackground(this, dpiScale)));
                 }
             }
 
@@ -1332,7 +1374,12 @@ namespace NeeView
                 return false;
             }
 
-            var background = GetBackgroundColor();
+            var background = HdrViewBackground.CreateArea(_background, _background.Bg1Brush, _background.Bg2Brush, this, dpiScale);
+            if (background.Image is not null && ReferenceEquals(background.Image, _failedBackgroundImage))
+            {
+                background = background.WithoutImage();
+            }
+
             var description = Describe(width, height, background, scene);
 
             // 別のモニターに移ったときと、Windowsの設定が変わったときは、絵の中身が同じでも出力の色空間を決め直して描き直す。
@@ -1364,9 +1411,34 @@ namespace NeeView
                 textures.Add(texture);
             }
 
+            // 背景の画像のテクスチャも、ページの画像と同じく、できるまで前の絵を出したまま待つ。
+            // 作れなかったときは、背景の画像を描かずに下の単色だけで描く（背景のためにHDR表示をやめない）。
+            HdrViewTexture? backgroundTexture = null;
+            if (background.Image is BitmapSource backgroundImage)
+            {
+                backgroundTexture = _textureCache.TryGet(backgroundImage, null, "background", out var backgroundFailed);
+                if (backgroundFailed)
+                {
+                    Write($"background image failed size={backgroundImage.PixelWidth}x{backgroundImage.PixelHeight}");
+                    _failedBackgroundImage = backgroundImage;
+                    background = background.WithoutImage();
+                    description = Describe(width, height, background, scene);
+                }
+                else if (backgroundTexture is null)
+                {
+                    waiting.Add("background");
+                }
+            }
+
             if (waiting.Count > 0)
             {
-                _textureCache.Reserve(scene.Select(e => e.Control.Bitmap));
+                var reserved = scene.Select(e => e.Control.Bitmap).ToList();
+                if (background.Image is not null)
+                {
+                    reserved.Add(background.Image);
+                }
+
+                _textureCache.Reserve(reserved);
                 var holdDescription = "texture:" + string.Join(",", waiting);
                 if (!string.Equals(holdDescription, _lastHoldDescription, StringComparison.Ordinal))
                 {
@@ -1378,7 +1450,7 @@ namespace NeeView
             }
 
             // 表示中の絵が使っているテクスチャは捨てない。
-            _textureCache.Pin(textures);
+            _textureCache.Pin(backgroundTexture is null ? textures : textures.Append(backgroundTexture));
             _textureCache.Trim();
             var perfTexture = HdrPerfLog.Now;
 
@@ -1387,7 +1459,7 @@ namespace NeeView
                 RecheckOutput(reason, force: _isOutputDirty);
             }
 
-            if (!Render(width, height, background, scene, textures))
+            if (!Render(width, height, background, backgroundTexture, scene, textures))
             {
                 if (CheckDeviceLost("render"))
                 {
@@ -1418,7 +1490,7 @@ namespace NeeView
             {
                 _generation++;
                 var itemText = string.Join(",", scene.Zip(textures, (e, t) => $"{RuntimeHelpers.GetHashCode(e.Control)}:{e.Control.PageName}:{t.Kind}:{t.Width}x{t.Height}"));
-                Write($"present gen={_generation} reason={reason} items=[{itemText}] out={_outputMode} size={width}x{height} texture={HdrPerfLog.Ms(perfStart, perfTexture):0.0} render={HdrPerfLog.Ms(perfTexture, perfRender):0.0} present={HdrPerfLog.Ms(perfRender, perfPresent):0.0} hr=0x{present.Code:X8}");
+                Write($"present gen={_generation} reason={reason} items=[{itemText}] out={_outputMode} size={width}x{height} bg={background.FrontKind} texture={HdrPerfLog.Ms(perfStart, perfTexture):0.0} render={HdrPerfLog.Ms(perfTexture, perfRender):0.0} present={HdrPerfLog.Ms(perfRender, perfPresent):0.0} hr=0x{present.Code:X8}");
                 HdrPerfLog.Write($"view-present gen={_generation} items={scene.Count}");
             }
 
@@ -1647,16 +1719,11 @@ namespace NeeView
             DisposeSwapChain();
         }
 
-        private Color GetBackgroundColor()
-        {
-            // 単色でない背景（市松模様、画像など）は、いまは黒で代用する。
-            return _backgroundProvider() is SolidColorBrush brush ? brush.Color : System.Windows.Media.Colors.Black;
-        }
-
-        private static string Describe(int width, int height, Color background, List<SceneItem> scene)
+        private static string Describe(int width, int height, HdrViewAreaBackground background, List<SceneItem> scene)
         {
             var builder = new StringBuilder();
-            builder.Append(width).Append('x').Append(height).Append('|').Append(background.ToString());
+            builder.Append(width).Append('x').Append(height).Append('|');
+            background.AppendDescription(builder);
             foreach (var item in scene)
             {
                 var g = item.Geometry;
@@ -1666,6 +1733,7 @@ namespace NeeView
                     .Append(g.BottomLeft.X.ToString("0.00")).Append(',').Append(g.BottomLeft.Y.ToString("0.00")).Append(':')
                     .Append(g.Clip.IsEmpty ? "empty" : $"{g.Clip.X:0},{g.Clip.Y:0},{g.Clip.Width:0},{g.Clip.Height:0}")
                     .Append(':').Append(item.Control.IsNearestNeighbor ? 'p' : 'l');
+                item.PageBackground.AppendDescription(builder);
             }
 
             return builder.ToString();
@@ -1675,7 +1743,7 @@ namespace NeeView
 
         #region 描画
 
-        private bool Render(int width, int height, Color background, List<SceneItem> scene, List<HdrViewTexture> textures)
+        private bool Render(int width, int height, HdrViewAreaBackground background, HdrViewTexture? backgroundTexture, List<SceneItem> scene, List<HdrViewTexture> textures)
         {
             if (_device is null || _context is null)
             {
@@ -1691,15 +1759,47 @@ namespace NeeView
             using var backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
             using var rtv = _device.CreateRenderTargetView(backBuffer, null);
             _context.OMSetRenderTargets(rtv, null);
-            _context.ClearRenderTargetView(rtv, EncodeBackground(background));
+            _context.ClearRenderTargetView(rtv, EncodeBackground(background.Back));
             _context.RSSetViewports(new[] { new Viewport(0.0f, 0.0f, width, height, 0.0f, 1.0f) });
             _context.RSSetState(_rasterizerState);
             _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
             _context.VSSetShader(_vertexShader);
             _context.PSSetShader(_pixelShader);
-            _context.PSSetSamplers(0, new[] { _linearSampler!, _pointSampler! });
+            _context.PSSetSamplers(0, new[] { _linearSampler!, _pointSampler!, _linearWrapSampler!, _pointWrapSampler! });
+            _context.PSSetConstantBuffer(0, _constantBuffer);
 
-            var backgroundSrgb = new Vector4(background.R / 255.0f, background.G / 255.0f, background.B / 255.0f, 1.0f);
+            // 表示エリアの背景の値。画像を描くときも、透過のある画像の下の色を求めるのに使う。
+            var frameConstants = new ItemConstants()
+            {
+                OutputParams = new Vector4((float)_outputMode, _paperWhiteNits, _isSdrLinear ? 1.0f : 0.0f, 0.0f),
+                AreaBack = HdrViewBackground.ToSrgbVector(background.Back),
+                AreaParams = new Vector4((float)background.FrontKind, background.IsPointSampled ? 1.0f : 0.0f, backgroundTexture?.Kind == 0 ? 1.0f : 0.0f, 0.0f),
+                AreaColor0 = HdrViewBackground.ToSrgbVector(background.Front0),
+                AreaColor1 = HdrViewBackground.ToSrgbVector(background.Front1),
+                AreaRect = new Vector4((float)background.Origin.X, (float)background.Origin.Y, (float)background.CellSize.Width, (float)background.CellSize.Height),
+            };
+
+            // 背景の画像のテクスチャが無いときは、画像を描かずに下の単色だけにする。
+            if (backgroundTexture is null && (background.FrontKind == HdrViewBackgroundKind.Image || background.FrontKind == HdrViewBackgroundKind.ImageTile))
+            {
+                frameConstants.AreaParams.X = (float)HdrViewBackgroundKind.None;
+            }
+
+            // 背景の画像が無いときは、シェーダーは読まないが、前の絵の背景の画像を付けたままにしないよう、ページの画像を付けておく。
+            if ((backgroundTexture ?? textures.FirstOrDefault()) is HdrViewTexture backgroundSlot)
+            {
+                _context.PSSetShaderResource(3, backgroundSlot.BaseView);
+            }
+
+            // 背景を描く。単色だけなら、塗りつぶしで済んでいる。
+            if (frameConstants.AreaParams.X > 0.5f)
+            {
+                var backgroundConstants = frameConstants;
+                backgroundConstants.Flags = new Vector4(0.0f, 0.0f, 0.0f, 1.0f);
+                _context.RSSetScissorRect(new Vortice.RawRect(0, 0, width, height));
+                _context.UpdateSubresource(in backgroundConstants, _constantBuffer!, 0, 0, 0, null);
+                _context.Draw(3, 0);
+            }
 
             for (var i = 0; i < scene.Count; i++)
             {
@@ -1731,15 +1831,13 @@ namespace NeeView
                     : new Vector4(0.0f, 0.0f, 1.0f, 1.0f);
 
                 var payload = texture.Payload;
-                var constants = new ItemConstants()
-                {
-                    UvRect = uvRect,
-                    MapOrigin = mapOrigin,
-                    MapAxisY = mapAxisY,
-                    OutputParams = new Vector4((float)_outputMode, _paperWhiteNits, _isSdrLinear ? 1.0f : 0.0f, texture.Kind),
-                    Flags = new Vector4(item.Control.IsNearestNeighbor ? 1.0f : 0.0f, item.Control.HasAlpha ? 1.0f : 0.0f, texture.LutView is not null ? 1.0f : 0.0f, 0.0f),
-                    BackgroundSrgb = backgroundSrgb,
-                };
+                var constants = frameConstants;
+                constants.UvRect = uvRect;
+                constants.MapOrigin = mapOrigin;
+                constants.MapAxisY = mapAxisY;
+                constants.OutputParams.W = texture.Kind;
+                constants.Flags = new Vector4(item.Control.IsNearestNeighbor ? 1.0f : 0.0f, item.Control.HasAlpha ? 1.0f : 0.0f, texture.LutView is not null ? 1.0f : 0.0f, 0.0f);
+                SetPageBackground(ref constants, item.PageBackground, width, height);
 
                 var toOutput = GetOutputMatrix(texture.ColorProfile);
                 constants.ToOutput0 = new Vector4(toOutput[0], toOutput[1], toOutput[2], 0.0f);
@@ -1756,7 +1854,6 @@ namespace NeeView
                 }
 
                 _context.UpdateSubresource(in constants, _constantBuffer!, 0, 0, 0, null);
-                _context.PSSetConstantBuffer(0, _constantBuffer);
                 _context.PSSetShaderResource(0, texture.BaseView);
                 _context.PSSetShaderResource(1, texture.GainView ?? texture.BaseView);
                 _context.PSSetShaderResource(2, texture.LutView ?? texture.BaseView);
@@ -1764,6 +1861,30 @@ namespace NeeView
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// 透過画像の下に敷くページの背景の値を入れる。位置を求められないときは敷かない。
+        /// </summary>
+        private static void SetPageBackground(ref ItemConstants constants, HdrViewPageBackground page, int width, int height)
+        {
+            constants.PageParams = default;
+            if (page.Kind == HdrViewBackgroundKind.None)
+            {
+                return;
+            }
+
+            var geometry = new HdrViewItemGeometry(page.TopLeft, page.TopRight, page.BottomLeft, Rect.Empty);
+            if (!TryCreateMapping(geometry, width, height, out var mapOrigin, out var mapAxisY))
+            {
+                return;
+            }
+
+            constants.PageParams = new Vector4((float)page.Kind, (float)page.CellSize.X, (float)page.CellSize.Y, 0.0f);
+            constants.PageColor0 = HdrViewBackground.ToSrgbVector(page.Color0);
+            constants.PageColor1 = HdrViewBackground.ToSrgbVector(page.Color1);
+            constants.PageMapOrigin = mapOrigin;
+            constants.PageMapAxisY = mapAxisY;
         }
 
         /// <summary>
@@ -2213,6 +2334,8 @@ namespace NeeView
                 _pixelShader = _device.CreatePixelShader(psByteCode, null);
                 _linearSampler = _device.CreateSamplerState(SamplerDescription.LinearClamp);
                 _pointSampler = _device.CreateSamplerState(SamplerDescription.PointClamp);
+                _linearWrapSampler = _device.CreateSamplerState(SamplerDescription.LinearWrap);
+                _pointWrapSampler = _device.CreateSamplerState(SamplerDescription.PointWrap);
                 _rasterizerState = _device.CreateRasterizerState(new RasterizerDescription(CullMode.None, FillMode.Solid) { ScissorEnable = true });
                 _constantBuffer = _device.CreateBuffer(new BufferDescription(
                     (uint)Marshal.SizeOf<ItemConstants>(),
@@ -2266,12 +2389,17 @@ PS_INPUT main(uint vertexId : SV_VertexID)
         // outputParams.x: 0 None, 1 Sdr, 2 ScRgb, 3 Hdr10 (OutputMode)
         // outputParams.z: SDRの出力を浮動小数点のバッファ（scRGB、線形）に書くとき1 (_isSdrLinear)
         // outputParams.w: 0 linear float, 1 encoded 8/16bit, 2 Ultra HDR (encoded 8bit + gain map) (HdrViewTexture.Kind)
+        // flags.w: 背景だけを描くとき1
+        // areaParams.x、pageParams.x: 0 None, 1 Solid, 2 Checker, 3 Image, 4 ImageTile (HdrViewBackgroundKind)
         private const string PixelShaderSource = @"
 Texture2D baseTexture : register(t0);
 Texture2D gainTexture : register(t1);
 Texture2D trcTexture : register(t2);
+Texture2D backTexture : register(t3);
 SamplerState linearSampler : register(s0);
 SamplerState pointSampler : register(s1);
+SamplerState linearWrapSampler : register(s2);
+SamplerState pointWrapSampler : register(s3);
 cbuffer ItemConstants : register(b0)
 {
     float4 uvRect;
@@ -2284,10 +2412,19 @@ cbuffer ItemConstants : register(b0)
     float4 gainOffsetSdr;
     float4 gainOffsetHdr;
     float4 flags;
-    float4 backgroundSrgb;
     float4 toOutput0;
     float4 toOutput1;
     float4 toOutput2;
+    float4 areaBack;
+    float4 areaParams;
+    float4 areaColor0;
+    float4 areaColor1;
+    float4 areaRect;
+    float4 pageParams;
+    float4 pageColor0;
+    float4 pageColor1;
+    float4 pageMapOrigin;
+    float4 pageMapAxisY;
 };
 
 static const float TrcLutSize = 4096.0;
@@ -2339,8 +2476,142 @@ float3 LinearNitsToPq(float3 nits)
     return pow(num / den, m2);
 }
 
+// Alpha blending in encoded sRGB values (the same as WPF).
+float3 BlendSrgb(float3 under, float4 over)
+{
+    return lerp(under, over.rgb, saturate(over.a));
+}
+
+// Checker pattern. The cell at the origin and every other cell from it use color1 (the color drawn on top).
+float4 Checker(float2 p, float2 cell, float4 color0, float4 color1)
+{
+    int2 index = (int2)floor(p / cell);
+    return ((index.x + index.y) & 1) == 0 ? color1 : color0;
+}
+
+// Background of the view area at a pixel (device pixels from the top-left of the window), in encoded sRGB.
+float3 AreaBackground(float2 position)
+{
+    float3 color = areaBack.rgb;
+    float kind = areaParams.x;
+    if (kind < 0.5)
+    {
+        return color;
+    }
+
+    if (kind < 1.5)
+    {
+        return BlendSrgb(color, areaColor0);
+    }
+
+    float2 p = position - areaRect.xy;
+    if (kind < 2.5)
+    {
+        return BlendSrgb(color, Checker(p, areaRect.zw, areaColor0, areaColor1));
+    }
+
+    float2 t = p / areaRect.zw;
+    float4 sampled = float4(0.0, 0.0, 0.0, 0.0);
+    if (kind > 3.5)
+    {
+        if (areaParams.y > 0.5)
+        {
+            sampled = backTexture.SampleLevel(pointWrapSampler, t, 0);
+        }
+        else
+        {
+            sampled = backTexture.SampleLevel(linearWrapSampler, t, 0);
+        }
+    }
+    else
+    {
+        if (t.x < 0.0 || t.x > 1.0 || t.y < 0.0 || t.y > 1.0)
+        {
+            return color;
+        }
+
+        sampled = backTexture.SampleLevel(linearSampler, t, 0);
+    }
+
+    if (areaParams.z > 0.5)
+    {
+        sampled.rgb = LinearToSrgb(saturate(sampled.rgb));
+    }
+
+    return BlendSrgb(color, sampled);
+}
+
+// Color under a transparent image: the page background (if any) over the view area background, in encoded sRGB.
+float3 UnderImage(float2 position, float2 uv)
+{
+    float3 color = AreaBackground(position);
+    if (pageParams.x < 0.5)
+    {
+        return color;
+    }
+
+    float2 p = pageMapOrigin.xy + uv.x * pageMapOrigin.zw + uv.y * pageMapAxisY.xy;
+    if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0)
+    {
+        return color;
+    }
+
+    float4 page = pageColor0;
+    if (pageParams.x > 1.5)
+    {
+        page = Checker(p, pageParams.yz, pageColor0, pageColor1);
+    }
+
+    return BlendSrgb(color, page);
+}
+
+// Encoded sRGB to linear RGB in the output primaries (BT.2020 for HDR10, BT.709 for the others).
+float3 SrgbToOutputLinear(float3 c)
+{
+    float3 linearColor = SrgbToLinear(c);
+    if (outputParams.x > 2.5)
+    {
+        linearColor = Rec709ToRec2020(linearColor);
+    }
+
+    return linearColor;
+}
+
+float4 EncodeOutput(float3 outputLinear)
+{
+    float mode = outputParams.x;
+    float paperWhiteNits = max(outputParams.y, 80.0);
+    if (mode > 2.5)
+    {
+        return float4(LinearNitsToPq(max(outputLinear, 0.0) * paperWhiteNits), 1.0);
+    }
+
+    if (mode > 1.5)
+    {
+        // scRGB: 1.0 is 80 nits.
+        return float4(outputLinear * (paperWhiteNits / 80.0), 1.0);
+    }
+
+    // SDR output: clip to SDR white (the same as WPF does).
+    // outputParams.z: 1 when the buffer is float (scRGB, linear), 0 when it is sRGB encoded.
+    // Encode with the inverse of SrgbToLinear, so SDR images come out unchanged.
+    outputLinear = saturate(outputLinear);
+    if (outputParams.z > 0.5)
+    {
+        return float4(outputLinear, 1.0);
+    }
+
+    return float4(LinearToSrgb(outputLinear), 1.0);
+}
+
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
+    // flags.w: draw only the background of the view area over the whole window.
+    if (flags.w > 0.5)
+    {
+        return EncodeOutput(SrgbToOutputLinear(AreaBackground(position.xy)));
+    }
+
     // uv: position in the window. Map it to the image; outside the image keep the background.
     float2 st = mapOrigin.xy + uv.x * mapOrigin.zw + uv.y * mapAxisY.xy;
     if (st.x < 0.0 || st.x > 1.0 || st.y < 0.0 || st.y > 1.0)
@@ -2359,10 +2630,16 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         sampled = baseTexture.Sample(linearSampler, sampleUv);
     }
 
-    float mode = outputParams.x;
     float kind = outputParams.w;
     bool hasAlpha = flags.y > 0.5;
     bool useProfile = flags.z > 0.5;
+
+    // Color under the transparent parts of the image, in encoded sRGB.
+    float3 underSrgb = float3(0.0, 0.0, 0.0);
+    if (hasAlpha)
+    {
+        underSrgb = UnderImage(position.xy, uv);
+    }
 
     // Linear RGB in the primaries of the source image.
     // Without a profile the source is sRGB; then alpha is blended in the encoded values (same as WPF).
@@ -2376,7 +2653,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         float3 encoded = saturate(sampled.rgb);
         if (hasAlpha && !useProfile)
         {
-            encoded = lerp(backgroundSrgb.rgb, encoded, saturate(sampled.a));
+            encoded = lerp(underSrgb, encoded, saturate(sampled.a));
         }
 
         sourceLinear = useProfile ? ProfileToLinear(encoded) : SrgbToLinear(encoded);
@@ -2404,37 +2681,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
     if (hasAlpha && (useProfile || kind < 0.5))
     {
-        float3 background = SrgbToLinear(backgroundSrgb.rgb);
-        if (mode > 2.5)
-        {
-            background = Rec709ToRec2020(background);
-        }
-
-        outputLinear = lerp(background, outputLinear, saturate(sampled.a));
+        outputLinear = lerp(SrgbToOutputLinear(underSrgb), outputLinear, saturate(sampled.a));
     }
 
-    float paperWhiteNits = max(outputParams.y, 80.0);
-    if (mode > 2.5)
-    {
-        return float4(LinearNitsToPq(max(outputLinear, 0.0) * paperWhiteNits), 1.0);
-    }
-
-    if (mode > 1.5)
-    {
-        // scRGB: 1.0 is 80 nits.
-        return float4(outputLinear * (paperWhiteNits / 80.0), 1.0);
-    }
-
-    // SDR output: clip to SDR white (the same as WPF does).
-    // outputParams.z: 1 when the buffer is float (scRGB, linear), 0 when it is sRGB encoded.
-    // Encode with the inverse of SrgbToLinear, so SDR images come out unchanged.
-    outputLinear = saturate(outputLinear);
-    if (outputParams.z > 0.5)
-    {
-        return float4(outputLinear, 1.0);
-    }
-
-    return float4(LinearToSrgb(outputLinear), 1.0);
+    return EncodeOutput(outputLinear);
 }";
 
         #endregion
