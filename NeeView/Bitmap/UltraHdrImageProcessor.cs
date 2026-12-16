@@ -7,15 +7,13 @@ using System.IO;
 using System.Numerics;
 using System.Text;
 using System.Text.RegularExpressions;
-using System.Threading.Tasks;
-using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
 namespace NeeView
 {
     /// <summary>
-    /// Ultra HDR (JPEG gain map) を scRGB 浮動小数点画像へ合成する。
+    /// Ultra HDR（JPEGのゲインマップ）の値とゲインマップの画像を読み、GPUで合成するための値（UltraHdrGpuPayload）を作る。
     /// </summary>
     internal static class UltraHdrImageProcessor
     {
@@ -64,91 +62,12 @@ namespace NeeView
 
         private static readonly ConcurrentDictionary<string, CachedUltraHdr> _cache = new(StringComparer.Ordinal);
         private static readonly ConcurrentQueue<string> _cacheOrder = new();
-        private static readonly ConcurrentDictionary<string, BitmapSource> _finalBitmapCache = new(StringComparer.Ordinal);
-        private static readonly ConcurrentDictionary<string, long> _finalBitmapCacheSize = new(StringComparer.Ordinal);
-        private static readonly ConcurrentQueue<string> _finalBitmapCacheOrder = new();
-        private static readonly float[] _srgbToLinearLut = BuildSrgbToLinearLut();
-        private static readonly ConcurrentDictionary<string, float[]> _gainPowLutCache = new(StringComparer.Ordinal);
-        private static readonly ConcurrentQueue<string> _gainPowLutCacheOrder = new();
         private static readonly object[] _processLocks = CreateProcessLocks();
         private static readonly object _cacheTrimLock = new();
         private static long _cacheTotalBytes;
-        private static long _finalBitmapCacheTotalBytes;
         private const int CacheLimit = 256;
-        private const int FinalBitmapCacheLimit = 96;
-        private const int GainPowLutCacheLimit = 128;
         private const long CacheBytesLimit = 768L * 1024L * 1024L;
-        private const long FinalBitmapCacheBytesLimit = 1536L * 1024L * 1024L;
         private const double MemoryPressureThreshold = 0.88;
-
-        internal static BitmapSource? TryCreateHdrBitmap(Stream sourceStream, BitmapSource sourceBitmap, HdrDisplayEnvironment.HdrDisplayProfile displayProfile, string? cacheKey = null, bool preferHighlightPreservation = false)
-        {
-            if (sourceStream is null || sourceBitmap is null)
-            {
-                return null;
-            }
-
-            if (!sourceStream.CanSeek)
-            {
-                return null;
-            }
-
-            if (sourceBitmap.PixelWidth <= 0 || sourceBitmap.PixelHeight <= 0)
-            {
-                return null;
-            }
-
-            var imageCacheKey = CreateCacheKey(cacheKey, sourceBitmap.PixelWidth, sourceBitmap.PixelHeight);
-            var finalCacheKey = CreateFinalBitmapCacheKey(imageCacheKey, displayProfile, preferHighlightPreservation);
-            if (!string.IsNullOrEmpty(finalCacheKey) && TryGetFinalBitmapCache(finalCacheKey, out var cachedBitmap))
-            {
-                Trace.WriteLine($"HDR: UltraHdr final cache hit key={finalCacheKey}");
-                return cachedBitmap;
-            }
-
-            lock (GetProcessLock(finalCacheKey))
-            {
-                if (!string.IsNullOrEmpty(finalCacheKey) && TryGetFinalBitmapCache(finalCacheKey, out cachedBitmap))
-                {
-                    Trace.WriteLine($"HDR: UltraHdr final cache hit(after-lock) key={finalCacheKey}");
-                    return cachedBitmap;
-                }
-
-                if (!string.IsNullOrEmpty(imageCacheKey) && _cache.TryGetValue(imageCacheKey, out var cached))
-                {
-                    Trace.WriteLine($"HDR: UltraHdr cache hit key={imageCacheKey}");
-                    var cachedResult = CreateScRgbBitmap(sourceBitmap, cached.GainMapBitmap, cached.Metadata, displayProfile, preferHighlightPreservation);
-                    SetFinalBitmapCache(finalCacheKey, cachedResult);
-                    return cachedResult;
-                }
-
-                var sourceBytes = ReadAllBytes(sourceStream);
-                if (sourceBytes.Length == 0)
-                {
-                    return null;
-                }
-
-                if (!TryReadUltraHdr(sourceBytes, out var metadata, out var gainMapBytes))
-                {
-                    return null;
-                }
-
-                var gainMap = DecodeGainMap(gainMapBytes, sourceBitmap.PixelWidth, sourceBitmap.PixelHeight);
-                if (gainMap is null)
-                {
-                    return null;
-                }
-
-                if (!string.IsNullOrEmpty(imageCacheKey))
-                {
-                    SetGainMapCache(imageCacheKey, metadata, gainMap);
-                }
-
-                var result = CreateScRgbBitmap(sourceBitmap, gainMap, metadata, displayProfile, preferHighlightPreservation);
-                SetFinalBitmapCache(finalCacheKey, result);
-                return result;
-            }
-        }
 
         internal static UltraHdrGpuPayload? TryCreateGpuPayload(Stream sourceStream, BitmapSource sourceBitmap, string? cacheKey = null)
         {
@@ -235,15 +154,9 @@ namespace NeeView
             lock (_cacheTrimLock)
             {
                 _cache.Clear();
-                _finalBitmapCache.Clear();
-                _finalBitmapCacheSize.Clear();
-                _gainPowLutCache.Clear();
                 _cacheTotalBytes = 0;
-                _finalBitmapCacheTotalBytes = 0;
 
                 while (_cacheOrder.TryDequeue(out _)) { }
-                while (_finalBitmapCacheOrder.TryDequeue(out _)) { }
-                while (_gainPowLutCacheOrder.TryDequeue(out _)) { }
             }
 
             Trace.WriteLine("HDR: UltraHdr caches cleared.");
@@ -313,76 +226,6 @@ namespace NeeView
             Trace.WriteLine($"HDR: UltraHdr cache store key={key}, entries={_cache.Count}, bytes={ToMiB(_cacheTotalBytes):0.0}MiB");
         }
 
-        private static string CreateFinalBitmapCacheKey(string imageCacheKey, HdrDisplayEnvironment.HdrDisplayProfile profile, bool preferHighlightPreservation)
-        {
-            if (string.IsNullOrEmpty(imageCacheKey))
-            {
-                return string.Empty;
-            }
-
-            return imageCacheKey + $"|bpc={profile.BitsPerColorChannel}|peak={profile.PeakBrightnessNits:0.0}|paper={profile.PaperWhiteNits:0.0}|preserveHighlights={preferHighlightPreservation}";
-        }
-
-        private static bool TryGetFinalBitmapCache(string key, out BitmapSource bitmap)
-        {
-            bitmap = null!;
-
-            if (string.IsNullOrEmpty(key))
-            {
-                return false;
-            }
-
-            if (!_finalBitmapCache.TryGetValue(key, out var resolved))
-            {
-                return false;
-            }
-
-            bitmap = resolved;
-
-            return true;
-        }
-
-        private static void SetFinalBitmapCache(string key, BitmapSource bitmap)
-        {
-            if (string.IsNullOrEmpty(key))
-            {
-                return;
-            }
-
-            var bytes = EstimateBitmapBytes(bitmap);
-
-            lock (_cacheTrimLock)
-            {
-                if (_finalBitmapCacheSize.TryGetValue(key, out var oldBytes))
-                {
-                    _finalBitmapCacheTotalBytes -= oldBytes;
-                }
-
-                _finalBitmapCache[key] = bitmap;
-                _finalBitmapCacheSize[key] = bytes;
-                _finalBitmapCacheTotalBytes += bytes;
-                _finalBitmapCacheOrder.Enqueue(key);
-                TrimFinalBitmapCache();
-                TrimForMemoryPressure();
-            }
-
-            Trace.WriteLine($"HDR: UltraHdr final cache store key={key}, entries={_finalBitmapCache.Count}, bytes={ToMiB(_finalBitmapCacheTotalBytes):0.0}MiB");
-        }
-
-        private static void TrimFinalBitmapCache()
-        {
-            while ((_finalBitmapCache.Count > FinalBitmapCacheLimit || _finalBitmapCacheTotalBytes > FinalBitmapCacheBytesLimit) && _finalBitmapCacheOrder.TryDequeue(out var key))
-            {
-                if (_finalBitmapCache.TryRemove(key, out _))
-                {
-                    if (_finalBitmapCacheSize.TryRemove(key, out var bytes))
-                    {
-                        _finalBitmapCacheTotalBytes -= bytes;
-                    }
-                }
-            }
-        }
-
         private static void TrimForMemoryPressure()
         {
             var info = GC.GetGCMemoryInfo();
@@ -398,9 +241,7 @@ namespace NeeView
             }
 
             var targetCacheBytes = CacheBytesLimit / 2;
-            var targetFinalBytes = FinalBitmapCacheBytesLimit / 2;
             var targetCacheCount = CacheLimit / 2;
-            var targetFinalCount = FinalBitmapCacheLimit / 2;
 
             while ((_cacheTotalBytes > targetCacheBytes || _cache.Count > targetCacheCount) && _cacheOrder.TryDequeue(out var key))
             {
@@ -410,18 +251,7 @@ namespace NeeView
                 }
             }
 
-            while ((_finalBitmapCacheTotalBytes > targetFinalBytes || _finalBitmapCache.Count > targetFinalCount) && _finalBitmapCacheOrder.TryDequeue(out var key))
-            {
-                if (_finalBitmapCache.TryRemove(key, out _))
-                {
-                    if (_finalBitmapCacheSize.TryRemove(key, out var bytes))
-                    {
-                        _finalBitmapCacheTotalBytes -= bytes;
-                    }
-                }
-            }
-
-            Trace.WriteLine($"HDR: memory-pressure trim applied. load={loadRatio:0.00}, cache={ToMiB(_cacheTotalBytes):0.0}MiB, final={ToMiB(_finalBitmapCacheTotalBytes):0.0}MiB");
+            Trace.WriteLine($"HDR: memory-pressure trim applied. load={loadRatio:0.00}, cache={ToMiB(_cacheTotalBytes):0.0}MiB");
         }
 
         private static long EstimateBitmapBytes(BitmapSource bitmap)
@@ -690,7 +520,7 @@ namespace NeeView
             try
             {
                 // ゲインマップは元の大きさのまま持つ。Pixelの写真のように元の画像の4分の1の大きさのことがある。
-                // GPUでは画像の中の位置で読むので、読むときになめらかに引き伸ばされる。CPUの合成（CreateScRgbBitmap）は大きさが違えば自分で広げる。
+                // GPUでは画像の中の位置で読むので、読むときになめらかに引き伸ばされる。
                 using var ms = new MemoryStream(gainMapBytes);
                 var bitmap = new BitmapImage();
                 bitmap.BeginInit();
@@ -724,178 +554,6 @@ namespace NeeView
             {
                 return null;
             }
-        }
-
-        private static BitmapSource CreateScRgbBitmap(BitmapSource sourceBitmap, BitmapSource gainMapBitmap, UltraHdrMetadata metadata, HdrDisplayEnvironment.HdrDisplayProfile displayProfile, bool preferHighlightPreservation)
-        {
-            var width = sourceBitmap.PixelWidth;
-            var height = sourceBitmap.PixelHeight;
-
-            var source = sourceBitmap.Format == PixelFormats.Bgr32
-                ? sourceBitmap
-                : new FormatConvertedBitmap(sourceBitmap, PixelFormats.Bgr32, null, 0);
-
-            var gain = gainMapBitmap;
-            if (gainMapBitmap.PixelWidth != width || gainMapBitmap.PixelHeight != height)
-            {
-                var visual = new DrawingVisual();
-                using (var context = visual.RenderOpen())
-                {
-                    context.DrawImage(gainMapBitmap, new Rect(0, 0, width, height));
-                }
-
-                var resized = new RenderTargetBitmap(width, height, 96.0, 96.0, PixelFormats.Pbgra32);
-                resized.Render(visual);
-                resized.Freeze();
-                gain = resized;
-            }
-
-            if (gain.Format != PixelFormats.Gray8)
-            {
-                gain = new FormatConvertedBitmap(gain, PixelFormats.Gray8, null, 0);
-            }
-
-            source.Freeze();
-            gain.Freeze();
-
-            var sourceStride = (width * source.Format.BitsPerPixel + 7) / 8;
-            var sourcePixels = new byte[sourceStride * height];
-            source.CopyPixels(sourcePixels, sourceStride, 0);
-
-            var gainStride = (width * gain.Format.BitsPerPixel + 7) / 8;
-            var gainPixels = new byte[gainStride * height];
-            gain.CopyPixels(gainPixels, gainStride, 0);
-
-            var dstFloats = new float[width * height * 4];
-
-            // CPUの合成。チャンネルごとの値には対応せず、赤のチャンネルの値で3チャンネルとも合成する。
-            var gainMin = metadata.GainMapMin.X;
-            var gainMax = metadata.GainMapMax.X;
-            var gainRange = gainMax - gainMin;
-            var gamma = MathF.Max(metadata.Gamma.X, 0.0001f);
-            var offsetSdr = metadata.OffsetSdr.X;
-            var offsetHdr = metadata.OffsetHdr.X;
-            var gainPowLut = GetOrCreateGainPowLut(gainMin, gainRange, gamma);
-
-            var maxScRgb = MathF.Max(displayProfile.MaxScRgb, 1.0f);
-            var kneeStart = maxScRgb * 0.70f;
-
-            Parallel.For(0, height, y =>
-            {
-                var sourceRow = y * sourceStride;
-                var gainRow = y * gainStride;
-
-                for (int x = 0; x < width; x++)
-                {
-                    var sourceIndex = sourceRow + x * 4;
-                    var gainIndex = gainRow + x;
-                    var dstIndex = (y * width + x) * 4;
-
-                    var scale = gainPowLut[gainPixels[gainIndex]];
-
-                    var b = _srgbToLinearLut[sourcePixels[sourceIndex]];
-                    var gValue = _srgbToLinearLut[sourcePixels[sourceIndex + 1]];
-                    var r = _srgbToLinearLut[sourcePixels[sourceIndex + 2]];
-
-                    dstFloats[dstIndex] = ApplyDisplayToneMap((r + offsetSdr) * scale - offsetHdr, maxScRgb, kneeStart, preferHighlightPreservation);
-                    dstFloats[dstIndex + 1] = ApplyDisplayToneMap((gValue + offsetSdr) * scale - offsetHdr, maxScRgb, kneeStart, preferHighlightPreservation);
-                    dstFloats[dstIndex + 2] = ApplyDisplayToneMap((b + offsetSdr) * scale - offsetHdr, maxScRgb, kneeStart, preferHighlightPreservation);
-                    dstFloats[dstIndex + 3] = 1.0f;
-                }
-            });
-
-            var result = BitmapSource.Create(width, height, sourceBitmap.DpiX, sourceBitmap.DpiY, PixelFormats.Rgba128Float, null, dstFloats, width * sizeof(float) * 4);
-            result.Freeze();
-            return result;
-        }
-
-        private static float SrgbToLinear(float value)
-        {
-            if (value <= 0.04045f)
-            {
-                return value / 12.92f;
-            }
-
-            return MathF.Pow((value + 0.055f) / 1.055f, 2.4f);
-        }
-
-        private static float[] BuildSrgbToLinearLut()
-        {
-            var lut = new float[256];
-            for (int i = 0; i < lut.Length; i++)
-            {
-                lut[i] = SrgbToLinear(i / 255.0f);
-            }
-
-            return lut;
-        }
-
-        private static float[] BuildGainPowLut(float gainMin, float gainRange, float gamma)
-        {
-            var lut = new float[256];
-            for (int i = 0; i < lut.Length; i++)
-            {
-                var gainValue = i / 255.0f;
-                // ゲインマップの値はGammaで符号化されているので、1 / Gamma乗で戻す（Ultra HDRの仕様）。
-                var weight = gamma == 1.0f ? gainValue : MathF.Pow(gainValue, 1.0f / gamma);
-                var gainLog2 = gainMin + gainRange * weight;
-                lut[i] = MathF.Pow(2.0f, gainLog2);
-            }
-
-            return lut;
-        }
-
-        private static float[] GetOrCreateGainPowLut(float gainMin, float gainRange, float gamma)
-        {
-            var key = $"{gainMin:0.######}|{gainRange:0.######}|{gamma:0.######}";
-            if (_gainPowLutCache.TryGetValue(key, out var lut))
-            {
-                return lut;
-            }
-
-            lut = BuildGainPowLut(gainMin, gainRange, gamma);
-            _gainPowLutCache[key] = lut;
-            _gainPowLutCacheOrder.Enqueue(key);
-            TrimGainPowLutCache();
-            return lut;
-        }
-
-        private static void TrimGainPowLutCache()
-        {
-            while (_gainPowLutCache.Count > GainPowLutCacheLimit && _gainPowLutCacheOrder.TryDequeue(out var key))
-            {
-                _gainPowLutCache.TryRemove(key, out _);
-            }
-        }
-
-        private static float ApplyDisplayToneMap(float value, float maxScRgb, float kneeStart, bool preferHighlightPreservation)
-        {
-            if (value < 0.0f)
-            {
-                return 0.0f;
-            }
-
-            if (preferHighlightPreservation)
-            {
-                // Keep highlights for true HDR presentation paths. 125 ~= 10,000 nits in scRGB (80 nits = 1.0).
-                return MathF.Min(value, 125.0f);
-            }
-
-            if (value <= kneeStart)
-            {
-                return value;
-            }
-
-            var shoulder = MathF.Max(maxScRgb - kneeStart, 0.01f);
-            var excess = value - kneeStart;
-            var compressed = kneeStart + shoulder * (excess / (excess + shoulder));
-
-            if (compressed > maxScRgb)
-            {
-                return maxScRgb;
-            }
-
-            return compressed;
         }
     }
 }

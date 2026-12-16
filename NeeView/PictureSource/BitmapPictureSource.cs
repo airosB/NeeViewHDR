@@ -15,11 +15,6 @@ namespace NeeView
     public class BitmapPictureSource : IPictureSource<IStreamSource>
     {
         private static readonly BitmapFactory _bitmapFactory = new();
-        private readonly object _hdrCacheLock = new();
-        private BitmapSource? _cachedHdrBitmap;
-        private string? _cachedHdrBitmapKey;
-        private bool? _cachedHdrRequested;
-        private bool? _cachedAdvancedColorEnabled;
 
 
         public BitmapPictureSource(ArchiveEntry archiveEntry, PictureInfo? pictureInfo)
@@ -83,13 +78,6 @@ namespace NeeView
             BitmapSource? rawBitmap = null;
             BitmapSource bitmapSource = (shouldTryGpuPayload ? TryCreateWideGamutBitmap(decodeStream, size, token, out rawBitmap) : null)
                 ?? _bitmapFactory.CreateBitmapSource(decodeStream, PictureInfo?.BitmapInfo, size, setting, token);
-
-            if (_cachedHdrRequested != isHdrDisplayRequested || _cachedAdvancedColorEnabled != displayProfile.IsAdvancedColorEnabled)
-            {
-                InvalidateCachedHdrBitmap();
-                _cachedHdrRequested = isHdrDisplayRequested;
-                _cachedAdvancedColorEnabled = displayProfile.IsAdvancedColorEnabled;
-            }
 
             Trace.WriteLine($"HDR: Effective state requested={isHdrDisplayRequested}, active={isHdrDisplayActive}, advancedColor={displayProfile.IsAdvancedColorEnabled}, detail={displayProfile.Detail}");
 
@@ -277,42 +265,6 @@ namespace NeeView
             var maxHeight = Math.Max(PictureInfo.Size.Height, Config.Current.Performance.MaximumSize.Height);
             var maxSize = new Size(maxWidth, maxHeight);
             return size.Limit(maxSize);
-        }
-
-        private string CreateHdrBitmapKey(BitmapSource bitmapSource, HdrDisplayEnvironment.HdrDisplayProfile profile, bool preferHighlightPreservation, bool isHdrDisplayRequested)
-        {
-            return $"{ArchiveEntry.EntryFullName}|{bitmapSource.PixelWidth}x{bitmapSource.PixelHeight}|hdrReq={isHdrDisplayRequested}|bpc={profile.BitsPerColorChannel}|peak={profile.PeakBrightnessNits:0.0}|preserveHighlights={preferHighlightPreservation}";
-        }
-
-        private void InvalidateCachedHdrBitmap()
-        {
-            lock (_hdrCacheLock)
-            {
-                _cachedHdrBitmapKey = null;
-                _cachedHdrBitmap = null;
-            }
-        }
-
-        private BitmapSource? GetCachedHdrBitmap(string key)
-        {
-            lock (_hdrCacheLock)
-            {
-                if (_cachedHdrBitmapKey == key)
-                {
-                    return _cachedHdrBitmap;
-                }
-            }
-
-            return null;
-        }
-
-        private void SetCachedHdrBitmap(string key, BitmapSource bitmap)
-        {
-            lock (_hdrCacheLock)
-            {
-                _cachedHdrBitmapKey = key;
-                _cachedHdrBitmap = bitmap;
-            }
         }
     }
 }

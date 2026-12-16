@@ -397,8 +397,9 @@ namespace NeeView.PageFrames
             }
             else if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
             {
-                // In HDR mode, avoid delayed visual reparent through transition socket.
-                // Late swap can introduce a post-switch blackout.
+                // HDR表示では切り替え用の差し替え先を通さず、すぐ入れ替える。
+                // 差し替え先を通すと、不透明度0の新しい中身と、入れ替え待ちの古い中身が両方とも表示中になり、
+                // 子ウィンドウ（HdrViewPresenter）は不透明度を見ないので、両方を描く対象にしてしまう。
                 StopTransitionSwapTimer();
                 _contentControl.Content = _content.Content;
                 _transitionContentControl.Visibility = Visibility.Collapsed;
@@ -727,8 +728,10 @@ namespace NeeView.PageFrames
             IsStable = stable;
             if (!stable && Config.Current.Image.Standard.IsHdrDisplayEnabled && Activity.IsSelected)
             {
-                // In HDR mode, collapsing unstable container can expose a black frame
-                // even while child HDR controls are already rendering.
+                // HDR表示では選択中以外のコンテナを隠しているので、選択中のコンテナまで畳むと見えるページが無くなる。
+                // そうなると子ウィンドウ（HdrViewPresenter）が隠れて、読み込みが終わるまで背景が見えてしまう。
+                // 起動直後や遠くのページへ飛んだときは、選択中のコンテナが読み込み前のページを受け持つので、ここに来る。
+                // 表示したままにしておけば、読み込みが終わるまで子ウィンドウが前の絵を出し続ける。
                 this.Visibility = Visibility.Visible;
                 Trace.WriteLine("HDRDBG: Keep container visible while unstable in HDR mode.");
                 return;
@@ -794,13 +797,6 @@ namespace NeeView.PageFrames
 
         public void FadeIn(TimeSpan duration)
         {
-            if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
-            {
-                // Avoid opacity animation path when HDR swap-chain (HwndHost) may be active.
-                ResetFade();
-                return;
-            }
-
             this.IsHitTestVisible = true;
 
             this.Visibility = Visibility.Visible;
@@ -819,19 +815,6 @@ namespace NeeView.PageFrames
 
         public void FadeOut(TimeSpan duration)
         {
-            if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
-            {
-                // Avoid opacity animation path when HDR swap-chain (HwndHost) may be active.
-                CancelFadeAnime();
-                _contentControl.Opacity = 1.0;
-                _transitionContentControl.Opacity = 1.0;
-                Background = Brushes.Transparent;
-                this.IsHitTestVisible = false;
-                this.Visibility = Visibility.Collapsed;
-                this.Opacity = 1.0;
-                return;
-            }
-
             this.IsHitTestVisible = false;
 
             if (this.Visibility == Visibility.Collapsed)

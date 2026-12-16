@@ -22,7 +22,8 @@
    - 依頼者のモニター（INNOCN GA32V1M、mini-LED。HDR 表示中はローカルディミングを完全には切れない）では、「次の画像が暗く出てから安定する」見え方がある。`HDROUT` で PC の出力の明るさが最初から一定なら、モニター側の反応として追わない。
 4. 次の作業（依頼者に優先順位を確認してから始める。決まらなければ上から）
    1. 背景。市松模様、カスタム（画像）の背景、透過画像の下のページの背景（`PageBackgroundSource`）。いまは単色以外は黒で代わりに塗っている（`HdrViewPresenter.GetBackgroundColor`）。透過画像は表示エリアの背景色と合成している。
-   2. 片付け。呼ばれていない CPU の合成（`UltraHdrImageProcessor.TryCreateHdrBitmap` と、それだけが使うキャッシュや表。`BitmapPictureSource` の `_cachedHdrBitmap` などのキャッシュも、まだ使われているかは確かめていない）、`tools/HdrDiag/Extract-HdrTimeline.ps1` の出なくなったタグ（`HDRCHK`、`HDRGEN`、`HDRHOLD`、`HDRPATH`、`HDRTRACE`、`HDRVIS`、`useTrueHdrSwapChain=`）、`PageFrameContainer` などの HDR の分岐のうち新方式で要らないもの（外すなら 1 つずつ実機で確かめる。下の「ページの表示まわりの HDR の分岐」）。
+   2. 片付け（残り）。`PageFrameContainer` の切り替え用の差し替え先 `_transitionContentControl`（新しい中身を不透明度 0 で重ねておき、読み込みの 120ms 後に入れ替える）は、旧方式のときにこのフォークで足したもので、upstream には無い。HDR 表示では使っていない（`AttachContent` と `EndContentTransition` の HDR の分岐）。SDR でも要らなければ、差し替え先ごと外して upstream と同じ入れ替え方に戻せる。外すなら、HDR 表示のオフでページ送り（フェードあり・なし）、パノラマ、ブックの切り替えを実機で確かめる。
+      - 2026-12-16 に済んだもの: CPU の合成（`UltraHdrImageProcessor.TryCreateHdrBitmap` と、それだけが使うキャッシュ、`BitmapPictureSource` の `_cachedHdrBitmap` など）、`Extract-HdrTimeline.ps1` の出なくなったタグ、`PageFrameContainer.FadeIn` / `FadeOut` の HDR の分岐（HDR 表示では呼ばれないため）。`SetStable` と `AttachContent` / `EndContentTransition` の HDR の分岐は今の仕組みでも要るので残し、理由を下の「ページの表示まわりの HDR の分岐」に書いた。
 5. ビルド
    - WSL から `dotnet.exe build NeeView/NeeView.csproj -c Debug -p:Platform=x64 -p:BuildProjectReferences=false -nologo -v minimal`。依存も含めたビルドは、SevenZip が `netstandard2.0` のエラーを出すことがある。
 6. 実機確認
@@ -85,6 +86,8 @@
 - `PageFrameBox`: HDR 表示ではフェードをやめてすぐ切り替える。パノラマでないときは選択中以外のコンテナを隠す（`KeepOnlyContainerVisible`。子ウィンドウは表示されているコンテナの中身をすべて描こうとするため）。パノラマではすべて表示する（`UpdateContainerVisibilityInHdr`）。HDR 表示を切り替えたときもコンテナの表示を合わせる（`UpdateContainerVisibilityForHdr`）。
   - 直す前のパノラマで隣のページが見えていたのは、ページ送りのたびに `PageFrameContainerFiller` が作り直しの印の付いた隣のコンテナを `SetStable(true)` で表示に戻していたため。`SetStable` は `IsHitTestVisible` を戻さないので、隣のコンテナは `GetViewContainer`（画面の中央のページを選び直す処理）の候補から外れたままだった。
   - パノラマで速くページを送ると、読み込みが追いつくまで前の絵を出したまま止まる（実機のログで約 850ms）。決まりどおりの動き。
+- `PageFrameContainer.SetStable`: HDR 表示では、選択中のコンテナは読み込み前でも畳まない。起動直後や遠くのページへ飛んだときは、選択中のコンテナが読み込み前のページを受け持つ（ログの `HDRDBG: Keep container visible while unstable in HDR mode.`）。選択中以外は隠しているので、ここで畳むと見えるページが無くなり、子ウィンドウが隠れて（`mode hidden reason=empty`）背景が見える。
+- `PageFrameContainer.AttachContent` / `EndContentTransition`: HDR 表示では切り替え用の差し替え先を通さず、すぐ入れ替える。差し替え先を通すと、不透明度 0 の新しい中身と入れ替え待ちの古い中身が両方とも表示中になり、`CollectScene` は不透明度を見ないので両方を描く対象にしてしまう。
 - ページの削除のあとは、読み込みを待たずに選択を切り替える（`forceSelection`）。末尾のページを削除したときは、操作できない状態でもページのコンテナを仮に選ぶ（`SelectTargetNode`。Debug ビルドの `Debug.Assert` で落ちたため）。
 - `PageFrameContainerCollection.SetDirty`: 使い回し用に取っておいたコンテナ（`_recycledContainers`）にも作り直しの印を付ける（HDR 表示のオフのあいだに作った SDR の中身が残らないように）。
 - 読み込み前に作ったページ要素は、大きさとして直前のページの大きさ（`PageContent.UndefinedSize`）を仮に持つ。`ViewContent.LoadViewSourceAsync` は、そのあいだ（`PageDataSource.PictureInfo` が null）は要求サイズを `Size.Empty`（元の大きさ）にする。仮の大きさで作ると、先読みの外へ飛んだとき（Home キーなど）に縦横比の違う引き伸ばされた絵ができ、子ウィンドウはビットマップの縦横比で描くので、横長の画像が一瞬縦長に出た。

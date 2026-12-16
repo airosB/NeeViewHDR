@@ -15,10 +15,7 @@ namespace NeeView
     /// </summary>
     internal static class HdrDisplayEnvironment
     {
-        public readonly record struct HdrDisplayProfile(bool IsAdvancedColorEnabled, int BitsPerColorChannel, float PeakBrightnessNits, float PaperWhiteNits, string Detail)
-        {
-            public float MaxScRgb => PeakBrightnessNits / 80.0f;
-        }
+        public readonly record struct HdrDisplayProfile(bool IsAdvancedColorEnabled, int BitsPerColorChannel, float PeakBrightnessNits, float PaperWhiteNits, string Detail);
 
         private const uint QdcOnlyActivePaths = 0x00000002;
         private const int ErrorSuccess = 0;
