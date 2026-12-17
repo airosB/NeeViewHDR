@@ -74,19 +74,24 @@ namespace NeeView
             // Window状態初期化
             Trace.WriteLine("Initialize WindowShapeSnap");
             InitializeWindowShapeSnap();
+            StartupLog.Mark("App.MainWindow InitializeWindowShapeSnap done");
 
             // win proc
             _windowProcedure = new WindowProcedure(this);
+            StartupLog.Mark("App.MainWindow WindowProcedure created");
 
             Trace.WriteLine("Initialize WindowStateManager");
             _windowStateManager = new WindowStateManager(this);
+            StartupLog.Mark("App.MainWindow WindowStateManager created");
             _windowController = new MainWindowController(this, _windowStateManager);
+            StartupLog.Mark("App.MainWindow MainWindowController created");
 
             Trace.WriteLine("Initialize ContextMenuWatcher");
             ContextMenuWatcher.Initialize();
 
             Trace.WriteLine("Initialize MouseHorizontalWheelService");
             MouseHorizontalWheelService.SubscribeHorizontalWheelEvent(this);
+            StartupLog.Mark("App.MainWindow ContextMenuWatcher/MouseHorizontalWheelService done");
 
             // 固定画像初期化
             Trace.WriteLine("Initialize StaticImages");
@@ -109,10 +114,13 @@ namespace NeeView
             // ViewComponent Mouse/TouchCommand
             RoutedCommandTable.Current.AddMouseInput(_viewComponent.MouseInput);
             RoutedCommandTable.Current.AddTouchInput(_viewComponent.TouchInput);
+            StartupLog.Mark("App.MainWindow RoutedCommandTable mouse/touch input added");
 
             MainViewManager.Initialize(_viewComponent, this.MainViewSocket);
+            StartupLog.Mark("App.MainWindow MainViewManager.Initialize done");
 
             MainWindowModel.Initialize(_windowController, _visibleAtOnceMessenger);
+            StartupLog.Mark("App.MainWindow MainWindowModel.Initialize done");
 
             // MainWindow : ViewModel
             _vm = new MainWindowViewModel(MainWindowModel.Current, _visibleAtOnceMessenger);
@@ -135,6 +143,7 @@ namespace NeeView
                 IsMouseEventTerminated = false
             };
             RoutedCommandTable.Current.AddMouseInput(new MouseInput(mouseContext));
+            StartupLog.Mark("App.MainWindow RoutedCommandBinding/MouseInput done");
 
             // サイドパネル初期化
             Trace.WriteLine("Initialize CustomLayoutPanelManager");
@@ -142,13 +151,27 @@ namespace NeeView
             StartupLog.Mark("App.MainWindow CustomLayoutPanelManager.Initialize done");
 
             // 各コントロールとモデルを関連付け
+            // NOTE: 起動時間の計測のため、モデルの生成 (初回の Current 参照を含む) と View への設定を分けて計測する
             _mediaControl = new MediaControl();
-            this.PageSliderView.Source = PageSlider.Current;
+            StartupLog.Mark("App.MainWindow MediaControl created");
+            var pageSlider = PageSlider.Current;
+            StartupLog.Mark("App.MainWindow PageSlider.Current created");
+            this.PageSliderView.Source = pageSlider;
+            StartupLog.Mark("App.MainWindow PageSliderView.Source set");
             this.MediaControlView.Source = _mediaControl;
-            this.FilmStripArea.Source = FilmStrip.Current;
-            this.MenuBar.Source = new MenuBar(_windowStateManager);
-            this.AddressBar.Source = new AddressBar();
-            StartupLog.Mark("App.MainWindow MenuBar/AddressBar created");
+            StartupLog.Mark("App.MainWindow MediaControlView.Source set");
+            var filmStrip = FilmStrip.Current;
+            StartupLog.Mark("App.MainWindow FilmStrip.Current created");
+            this.FilmStripArea.Source = filmStrip;
+            StartupLog.Mark("App.MainWindow FilmStripArea.Source set");
+            var menuBar = new MenuBar(_windowStateManager);
+            StartupLog.Mark("App.MainWindow MenuBar created");
+            this.MenuBar.Source = menuBar;
+            StartupLog.Mark("App.MainWindow MenuBar.Source set");
+            var addressBar = new AddressBar();
+            StartupLog.Mark("App.MainWindow AddressBar created");
+            this.AddressBar.Source = addressBar;
+            StartupLog.Mark("App.MainWindow AddressBar.Source set");
 
             _vm.MenuAutoHideDescription.SetMenuBar(this.MenuBar.Source);
 
@@ -193,8 +216,10 @@ namespace NeeView
                 (s, e) => AutoHideModeChanged());
 
             // initialize routed commands
+            StartupLog.Mark("App.MainWindow layout subscriptions done");
             Trace.WriteLine("Initialize RoutedCommandTable");
             RoutedCommandTable.Current.UpdateInputGestures();
+            StartupLog.Mark("App.MainWindow RoutedCommandTable.UpdateInputGestures done");
 
             // watch menu bar visibility
             this.MenuArea.IsVisibleChanged += (s, e) => Config.Current.MenuBar.IsVisible = this.MenuArea.IsVisible;
@@ -212,6 +237,7 @@ namespace NeeView
             // mouse activate
             Trace.WriteLine("Mouse activate");
             _mouseActivate = new MouseActivate(this);
+            StartupLog.Mark("App.MainWindow MouseActivate created");
 
             // key event for window
             this.PreviewKeyDown += MainWindow_PreviewKeyDown;
@@ -228,6 +254,7 @@ namespace NeeView
             // message layer space
             Trace.WriteLine("Initialize MessageLayerSpace");
             InitializeMessageLayerSpace();
+            StartupLog.Mark("App.MainWindow InitializeMessageLayerSpace done");
 
             // page caption
             Trace.WriteLine("Initialize PageCaption");
@@ -468,10 +495,12 @@ namespace NeeView
         // ウィンドウソース初期化後
         protected override void OnSourceInitialized(EventArgs e)
         {
+            // NOTE: base.OnSourceInitialized() は SourceInitialized イベントの購読先を呼び出す。購読先の処理時間を分けて見るために前後で計測する
+            StartupLog.Mark("App.MainWindow.OnSourceInitialized enter");
             base.OnSourceInitialized(e);
 
             Debug.WriteLine($"App.MainWindow.SourceInitialized: {App.Current.Stopwatch.ElapsedMilliseconds}ms");
-            StartupLog.Mark("App.MainWindow.SourceInitialized");
+            StartupLog.Mark("App.MainWindow.SourceInitialized (base.OnSourceInitialized done)");
 
             if (App.Current.Resources["Window.Background"] is SolidColorBrush brush)
             {
@@ -483,15 +512,18 @@ namespace NeeView
                 PInvoke.SetClassLongPtr((HWND)hwnd, GET_CLASS_LONG_INDEX.GCLP_HBRBACKGROUND, blackBrush);
                 PInvoke.InvalidateRect((HWND)hwnd, null, true);
             }
+            StartupLog.Mark("App.MainWindow.SourceInitialized: Win32 background brush done");
 
             // Chrome の情報を最新にする
             Trace.WriteLine("Refresh window state");
             _windowController.Refresh();
+            StartupLog.Mark("App.MainWindow.SourceInitialized: WindowController.Refresh done");
 
             // ウィンドウ座標の復元
             // NOTE: PInvoke.SetWindowPlacement() を呼ぶとLoadedイベントが発生する。WindowPlacementの処理順番に注意
             Trace.WriteLine("Initialize window place");
             InitializeWindowPlace();
+            StartupLog.Mark("App.MainWindow.SourceInitialized: InitializeWindowPlace done");
 
             Debug.WriteLine($"App.MainWindow.SourceInitialized.Done: {App.Current.Stopwatch.ElapsedMilliseconds}ms");
             StartupLog.Mark("App.MainWindow.SourceInitialized.Done");
@@ -514,9 +546,11 @@ namespace NeeView
 
             Trace.WriteLine("Initialize PendingItemManager");
             PendingItemManager.Initialize(this);
+            StartupLog.Mark("App.MainWindow.Loaded: PendingItemManager.Initialize done");
 
             Trace.WriteLine("Update MainViewManager");
             MainViewManager.Current.Update(false);
+            StartupLog.Mark("App.MainWindow.Loaded: MainViewManager.Update done");
 
             // レイアウト更新
             DirtyWindowLayout();
@@ -524,9 +558,11 @@ namespace NeeView
             // WinProc登録
             Trace.WriteLine("Initialize SystemDeviceWatcher");
             SystemDeviceWatcher.Current.Initialize(this);
+            StartupLog.Mark("App.MainWindow.Loaded: SystemDeviceWatcher.Initialize done");
 
             Trace.WriteLine("ViewModel.Loaded");
             _vm.Loaded();
+            StartupLog.Mark("App.MainWindow.Loaded: ViewModel.Loaded done");
 
             if (InputGestureDisplayString.ErrorMessages.Count > 0)
             {

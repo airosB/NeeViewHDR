@@ -117,7 +117,9 @@ namespace NeeView
             {
                 StartupLog.Mark("FolderConfigCollection.GetFolderParameter: DirectoryExists done");
                 // ファイルの古いパスを取得し、そのフォルダー設定取得を試みる
-                var oldPath = FileResolver.Current.GetOldPath(place, e => Folders.ContainsKey(e));
+                var fileResolver = FileResolver.Current;
+                StartupLog.Mark("FolderConfigCollection.GetFolderParameter: FileResolver.Current ready");
+                var oldPath = fileResolver.GetOldPath(place, e => Folders.ContainsKey(e));
                 StartupLog.Mark("FolderConfigCollection.GetFolderParameter: FileResolver.GetOldPath done");
                 if (oldPath is not null)
                 {

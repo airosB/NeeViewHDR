@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime;
 
@@ -8,12 +9,19 @@ namespace NeeView
     /// 起動時間の計測ログ。
     /// Release ビルドでも Trace 経由で出力する (LogFile 指定時に確認できる)。
     /// </summary>
+    /// <remarks>
+    /// ログファイルの出力先が決まる前に書いた行は手元にためておき、<see cref="AttachOutput"/> でまとめて出力する。
+    /// 各行の末尾には、プロセス全体の JIT と GC の累計を付ける。
+    /// 区間の差分が大きいのに JIT の増分が小さいときは、GC の停止時間 (pause) が増えていないかを見る。
+    /// </remarks>
     public static class StartupLog
     {
         private const string Prefix = "[Startup]";
 
         private static readonly Stopwatch _sw = Stopwatch.StartNew();
         private static readonly long _processOffsetMs = GetProcessOffsetMs();
+        private static readonly System.Threading.Lock _lock = new();
+        private static List<string>? _pending = new();
         private static long _lastMs;
         private static volatile bool _isFinished;
 
@@ -24,6 +32,28 @@ namespace NeeView
         {
             Mark("StartupLog.Finish");
             _isFinished = true;
+
+            // 出力先が最後まで決まらなかったときは、ためていた行を捨てる
+            lock (_lock)
+            {
+                _pending = null;
+            }
+        }
+
+        /// <summary>
+        /// 出力先 (Trace のリスナー) の準備ができたことを知らせる。ためていた行をここで出力する
+        /// </summary>
+        public static void AttachOutput()
+        {
+            lock (_lock)
+            {
+                if (_pending is null) return;
+                foreach (var line in _pending)
+                {
+                    Trace.WriteLine(line);
+                }
+                _pending = null;
+            }
         }
 
         /// <summary>
@@ -40,13 +70,12 @@ namespace NeeView
             if (_isFinished) return;
 
             var now = ElapsedMilliseconds;
-            long delta;
-            lock (_sw)
+            lock (_lock)
             {
-                delta = now - _lastMs;
+                var delta = now - _lastMs;
                 _lastMs = now;
+                WriteLineCore($"{Prefix} {now,6}ms (+{delta,5}ms) {label} {GetRuntimeText()} t={System.Environment.CurrentManagedThreadId}");
             }
-            Trace.WriteLine($"{Prefix} {now,6}ms (+{delta,5}ms) {label} {GetJitText()} t={System.Environment.CurrentManagedThreadId}");
         }
 
         /// <summary>
@@ -58,11 +87,42 @@ namespace NeeView
         }
 
         /// <summary>
-        /// JIT コンパイルの累計 (プロセス全体)。起動時間のうち JIT が占める割合の確認用
+        /// 計測済みの所要時間を出力する。
+        /// <see cref="Mark"/> と違い、直前のログからの差分の基準は更新しない
         /// </summary>
-        private static string GetJitText()
+        public static void WriteSpan(string label, double durationMilliseconds)
         {
-            return $"[jit={JitInfo.GetCompilationTime().TotalMilliseconds:F0}ms/{JitInfo.GetCompiledMethodCount()}m]";
+            if (_isFinished) return;
+
+            var now = ElapsedMilliseconds;
+            lock (_lock)
+            {
+                WriteLineCore($"{Prefix} {now,6}ms (span {durationMilliseconds,5:F0}ms) {label} {GetRuntimeText()} t={System.Environment.CurrentManagedThreadId}");
+            }
+        }
+
+        /// <summary>
+        /// 1 行を出力する。_lock の中から呼ぶこと
+        /// </summary>
+        private static void WriteLineCore(string line)
+        {
+            if (_pending is not null)
+            {
+                _pending.Add(line);
+            }
+            else
+            {
+                Trace.WriteLine(line);
+            }
+        }
+
+        /// <summary>
+        /// JIT コンパイルと GC の累計 (プロセス全体)。起動時間のうち JIT と GC が占める割合の確認用。
+        /// gc は世代 0/1/2 ごとの回数、pause は GC でスレッドが止まっていた時間の合計になる
+        /// </summary>
+        private static string GetRuntimeText()
+        {
+            return $"[jit={JitInfo.GetCompilationTime().TotalMilliseconds:F0}ms/{JitInfo.GetCompiledMethodCount()}m gc={GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)} pause={GC.GetTotalPauseDuration().TotalMilliseconds:F0}ms]";
         }
 
         private static long GetProcessOffsetMs()
@@ -90,10 +150,7 @@ namespace NeeView
 
             public void Dispose()
             {
-                if (_isFinished) return;
-
-                var now = ElapsedMilliseconds;
-                Trace.WriteLine($"{Prefix} {now,6}ms (span {now - _start,5}ms) {_label} {GetJitText()} t={System.Environment.CurrentManagedThreadId}");
+                WriteSpan(_label, ElapsedMilliseconds - _start);
             }
         }
     }

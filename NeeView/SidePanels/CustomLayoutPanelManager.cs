@@ -84,25 +84,31 @@ namespace NeeView
             // NOTE: To be on the safe side, initialize the floating point processor.
             NVInterop.NVFpReset();
 
+            StartupLog.Mark("CustomLayoutPanelManager ctor begin");
             _sidePanelProfile = new SidePanelProfile();
             _sidePanelProfile.Initialize();
+            StartupLog.Mark("CustomLayoutPanelManager ctor: SidePanelProfile.Initialize done");
 
             Resources["Floating"] = TextResources.GetString("LayoutPanel.Menu.Floating");
             Resources["Docking"] = TextResources.GetString("LayoutPanel.Menu.Docking");
             Resources["Close"] = TextResources.GetString("LayoutPanel.Menu.Close");
 
             WindowBuilder = new LayoutPanelWindowBuilder();
+            StartupLog.Mark("CustomLayoutPanelManager ctor: LayoutPanelWindowBuilder created");
 
             var panelKeys = _defaultDocs.SelectMany(e => e.Value.PanelLayout).SelectMany(e => e.Panels).ToArray();
 
             PanelsSource = SidePanelFactory.CreatePanels(panelKeys).ToDictionary(e => e.TypeCode, e => e);
+            StartupLog.Mark("CustomLayoutPanelManager ctor: SidePanelFactory.CreatePanels done");
             Panels = LayoutPanelFactory.CreatePanels(PanelsSource.Values).ToDictionary(e => e.Key, e => e);
+            StartupLog.Mark("CustomLayoutPanelManager ctor: LayoutPanelFactory.CreatePanels done");
 
             LeftDock = new LayoutDockPanelContent(this);
             LeftDock.Restore(_defaultDocs[LeftDockLabel]);
 
             RightDock = new LayoutDockPanelContent(this);
             RightDock.Restore(_defaultDocs[RightDockLabel]);
+            StartupLog.Mark("CustomLayoutPanelManager ctor: docks restored");
 
             Docks = new Dictionary<string, LayoutDockPanelContent>()
             {

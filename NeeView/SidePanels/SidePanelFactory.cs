@@ -14,6 +14,8 @@ namespace NeeView
 
         public static IPanel Create(string key)
         {
+            // NOTE: 時間にはパネルが参照するモデル (初回の Current 参照) の生成も含む
+            using var span = StartupLog.Span("SidePanelFactory.Create: " + key);
             return key switch
             {
                 nameof(FolderPanel) => new FolderPanel(BookshelfFolderList.Current),

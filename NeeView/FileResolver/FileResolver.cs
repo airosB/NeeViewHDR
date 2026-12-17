@@ -348,8 +348,15 @@ namespace NeeView
 
             try
             {
+                // NOTE: 起動時間の計測のため、初回のデータベース準備 (Lazy の生成) と検索を分けて計測する
                 var fileId = FileIdResolver.GetFileIdFromPath(path);
-                var resolved = FileIdTable.GetPath(fileId.ToFileIdEx(VolumeTable), predicate);
+                StartupLog.Mark("FileResolver.GetOldPath: GetFileIdFromPath done");
+                var fileIdTable = FileIdTable;
+                StartupLog.Mark("FileResolver.GetOldPath: FileIdTable ready");
+                var fileIdEx = fileId.ToFileIdEx(VolumeTable);
+                StartupLog.Mark("FileResolver.GetOldPath: ToFileIdEx (VolumeTable) done");
+                var resolved = fileIdTable.GetPath(fileIdEx, predicate);
+                StartupLog.Mark("FileResolver.GetOldPath: FileIdTable.GetPath done");
                 return resolved;
             }
             catch (Exception ex)

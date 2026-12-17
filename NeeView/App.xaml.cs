@@ -128,6 +128,10 @@ namespace NeeView
                 Trace.WriteLine($"App.Startup: PID={System.Environment.ProcessId}: {DateTime.Now}");
                 Trace.WriteLine($"App.Build: Config={BuildConfiguration}, Framework={System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}, ProcessPath={System.Environment.ProcessPath ?? "<unknown>"}, LogFile={Environment.LogFile}");
 
+                // ここまでにためていた起動時間の計測ログを出力する
+                StartupLog.AttachOutput();
+                StartupLog.Mark("App.Startup: TraceListener ready");
+
                 // ソフトウェアレンダリング
                 if (AppSettings.Current.SoftwareRendering)
                 {
@@ -137,6 +141,7 @@ namespace NeeView
 
                 // 未処理例外ハンドル
                 InitializeUnhandledException();
+                StartupLog.Mark("App.Startup: InitializeUnhandledException done");
 
                 await InitializeAsync(e);
             }
@@ -213,6 +218,7 @@ namespace NeeView
             // コマンドライン引数処理
             Trace.WriteLine("Parse commandline options");
             _option = ParseCommandLineOption(e.Args);
+            StartupLog.Mark("App.InitializeAsync: ParseCommandLineOption done");
 
             // 待機プロセス指定があれば、そのプロセスの終了を待つ
             if (_option.WaitProcess is not null && int.TryParse(_option.WaitProcess, out var pid))
@@ -256,6 +262,7 @@ namespace NeeView
             Trace.WriteLine("Load UserSetting bytes");
             UserSetting? setting = null;
             var settingResource = new UserSettingResource(_option.SettingFilename);
+            StartupLog.Mark("App.InitializeAsync: new UserSettingResource done");
 
             // create boot setting
             Trace.WriteLine("Create boot setting");
@@ -303,6 +310,7 @@ namespace NeeView
             Trace.WriteLine("Ensure UserSetting");
             setting ??= CreateUserSetting(settingResource);
             SaveData.Current.SetUserSettingFileStamp(setting.FileStamp);
+            StartupLog.Mark("App.InitializeAsync: SaveData.SetUserSettingFileStamp done");
             UserSettingTools.Restore(setting, UserSettingLoadOption.ReplaceConfig);
             StartupLog.Mark("App.InitializeAsync: UserSettingTools.Restore done");
 
@@ -413,8 +421,11 @@ namespace NeeView
             {
                 culture = CultureInfo.CurrentCulture;
             }
+            StartupLog.Mark("App.InitializeTextResource: GetCultureInfo done");
             TextResources.Initialize(culture);
+            StartupLog.Mark("App.InitializeTextResource: TextResources.Initialize done");
             InputGestureDisplayString.Initialize(TextResources.Resource);
+            StartupLog.Mark("App.InitializeTextResource: InputGestureDisplayString.Initialize done");
 
             // 開発用：テキストリソース検証
             //TextResources.ValidateAllCultures();
