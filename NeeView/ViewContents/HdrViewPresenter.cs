@@ -307,12 +307,17 @@ namespace NeeView
                 ReleaseGraphics();
             }
 
+            StartupLog.Mark("HdrViewPresenter.BuildWindowCore begin");
             _parentHwnd = hwndParent.Handle;
             _hwnd = CreateChildWindow(_parentHwnd);
+            StartupLog.Mark("HdrViewPresenter.BuildWindowCore: CreateChildWindow done");
             _overlayHoles = new();
             PrepareParentWindow(_parentHwnd);
+            StartupLog.Mark("HdrViewPresenter.BuildWindowCore: PrepareParentWindow done");
             AcquireDevice();
+            StartupLog.Mark("HdrViewPresenter.BuildWindowCore: AcquireDevice done");
             StartWatch();
+            StartupLog.Mark("HdrViewPresenter.BuildWindowCore: StartWatch done");
 
             Write($"window build hwnd=0x{_hwnd.ToInt64():X} parent=0x{_parentHwnd.ToInt64():X} device={_device is not null} pipeline={_pixelShader is not null}");
             RequestRender("build");
@@ -331,7 +336,9 @@ namespace NeeView
 
             _device = device;
             _context = context;
+            StartupLog.Mark("HdrViewPresenter.AcquireDevice: TryAcquire done");
             CreatePipeline();
+            StartupLog.Mark("HdrViewPresenter.AcquireDevice: CreatePipeline done");
             _textureCache.SetDevice(_device);
             return true;
         }
@@ -350,6 +357,7 @@ namespace NeeView
             // HDRの状態とSDRの白の明るさは、この子ウィンドウのいるモニターで調べる。
             // スワップチェーンの出力のモニター（DXGIのGetContainingOutput）も、子ウィンドウの位置で決まるため。
             HdrDisplayEnvironment.SetViewWindow(_hwnd);
+            StartupLog.Mark("HdrViewPresenter.PrepareParentWindow: HdrDisplayEnvironment.SetViewWindow done");
             HdrOutputProbe.EnsureStarted(parentHwnd);
             AttachParentHook(parentHwnd);
         }
@@ -2328,8 +2336,7 @@ namespace NeeView
 
             try
             {
-                var vsByteCode = Compiler.Compile(VertexShaderSource, "main", "HdrViewPresenter_VS", "vs_5_0", ShaderFlags.OptimizationLevel3, EffectFlags.None).ToArray();
-                var psByteCode = Compiler.Compile(PixelShaderSource, "main", "HdrViewPresenter_PS", "ps_5_0", ShaderFlags.OptimizationLevel3, EffectFlags.None).ToArray();
+                var (vsByteCode, psByteCode) = GetShaderByteCode();
                 _vertexShader = _device.CreateVertexShader(vsByteCode, null);
                 _pixelShader = _device.CreatePixelShader(psByteCode, null);
                 _linearSampler = _device.CreateSamplerState(SamplerDescription.LinearClamp);
@@ -2353,6 +2360,48 @@ namespace NeeView
                 _pixelShader?.Dispose();
                 _pixelShader = null;
             }
+        }
+
+        private static readonly System.Threading.Lock _shaderByteCodeLock = new();
+        private static Task<(byte[] Vertex, byte[] Pixel)>? _shaderByteCodeTask;
+
+        /// <summary>
+        /// シェーダーのコンパイルを別のスレッドで始める。
+        /// </summary>
+        /// <remarks>
+        /// コンパイルに 70ms ほどかかり、子ウィンドウを作るとき (起動中のメインウィンドウの表示) に UI スレッドを止めていた。
+        /// GPU のデバイスは要らないので、起動の早いうちに始めておく。2 回目以降の呼び出しでは何もしない。
+        /// </remarks>
+        public static void PrecompileShaders()
+        {
+            lock (_shaderByteCodeLock)
+            {
+                _shaderByteCodeTask ??= Task.Run(CompileShaders);
+            }
+        }
+
+        /// <summary>
+        /// コンパイル済みのシェーダーを受け取る。コンパイルが終わっていなければ、終わるまで待つ。
+        /// コンパイルに失敗していたときは、その例外を投げる
+        /// </summary>
+        private static (byte[] Vertex, byte[] Pixel) GetShaderByteCode()
+        {
+            PrecompileShaders();
+            var task = _shaderByteCodeTask!;
+            if (!task.IsCompleted)
+            {
+                using var span = StartupLog.Span("HdrViewPresenter.GetShaderByteCode: wait");
+                return task.GetAwaiter().GetResult();
+            }
+            return task.GetAwaiter().GetResult();
+        }
+
+        private static (byte[] Vertex, byte[] Pixel) CompileShaders()
+        {
+            using var span = StartupLog.Span("HdrViewPresenter.CompileShaders (background)");
+            var vsByteCode = Compiler.Compile(VertexShaderSource, "main", "HdrViewPresenter_VS", "vs_5_0", ShaderFlags.OptimizationLevel3, EffectFlags.None).ToArray();
+            var psByteCode = Compiler.Compile(PixelShaderSource, "main", "HdrViewPresenter_PS", "ps_5_0", ShaderFlags.OptimizationLevel3, EffectFlags.None).ToArray();
+            return (vsByteCode, psByteCode);
         }
 
         private const string VertexShaderSource = @"

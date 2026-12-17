@@ -110,11 +110,14 @@ namespace NeeView.Windows
             
             // １度目でウィンドウ位置が反映され表示するディスプレイが決定される
             PInvoke.SetWindowPlacement((HWND)hwnd, raw);
+            StartupLog.Mark("WindowPlacementTools.RestoreWindowPlacement: SetWindowPlacement #1 done");
             // ２度目でそのディスプレイDPIがウィンドウサイズに反映される
             PInvoke.SetWindowPlacement((HWND)hwnd, raw);
+            StartupLog.Mark("WindowPlacementTools.RestoreWindowPlacement: SetWindowPlacement #2 done");
 
             // WindowState を設定
             window.WindowState = placement.WindowState;
+            StartupLog.Mark("WindowPlacementTools.RestoreWindowPlacement: WindowState set");
         }
 
         private static WindowPlacement ConvertToWindowPlacement(WINDOWPLACEMENT raw)

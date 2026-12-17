@@ -492,6 +492,20 @@ namespace NeeView
             LayoutFrame();
         }
 
+        // NOTE: 起動時間の計測用。ウィンドウ全体のレイアウトにかかる時間を見る (StartupLog.Finish のあとは出力しない)
+        protected override Size MeasureOverride(Size availableSize)
+        {
+            using var span = !StartupLog.IsEnabled ? null : StartupLog.Span($"App.MainWindow.MeasureOverride {availableSize.Width:F0}x{availableSize.Height:F0}");
+            return base.MeasureOverride(availableSize);
+        }
+
+        // NOTE: 起動時間の計測用。ウィンドウ全体のレイアウトにかかる時間を見る (StartupLog.Finish のあとは出力しない)
+        protected override Size ArrangeOverride(Size arrangeBounds)
+        {
+            using var span = !StartupLog.IsEnabled ? null : StartupLog.Span($"App.MainWindow.ArrangeOverride {arrangeBounds.Width:F0}x{arrangeBounds.Height:F0}");
+            return base.ArrangeOverride(arrangeBounds);
+        }
+
         // ウィンドウソース初期化後
         protected override void OnSourceInitialized(EventArgs e)
         {
@@ -600,11 +614,17 @@ namespace NeeView
             Debug.WriteLine($"App.MainWindow.ContentRendered.Done: {App.Current.Stopwatch.ElapsedMilliseconds}ms");
             StartupLog.Mark("App.MainWindow.ContentRendered.Done");
             StartupDispatcherProbe.Stop();
+            StartupGCSuppressor.Stop();
             StartupLog.Finish();
+
+            // メインウィンドウの描画が始まったので、描画の準備用のウィンドウはもう要らない
+            StartupRenderWarmUp.Stop();
             Trace.WriteLine("App.MainWindow.ContentRendered Done");
 
             // 起動が終わったら、最初の HDR 画像を待たずに HDR 表示の準備（デバイスの作成）を始める。
             // HDR 表示を使わないなら、起動時の確認から引き継いだデバイスを捨てる。
+            // 起動時の確認は別のスレッドで動くので、デバイスを引き継ぐかどうかが決まるまで待ってから行う。
+            await TrueHdrPresentationProbe.WaitAsync();
             if (Config.Current.Image.Standard.IsHdrDisplayEnabled)
             {
                 HdrSharedDevice.Prewarm();

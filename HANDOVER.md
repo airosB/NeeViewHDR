@@ -1,6 +1,6 @@
 # HANDOVER
 
-## 次のエージェントへの指示（2026-12-16、コピー用）
+## 次のエージェントへの指示（2026-12-17、コピー用）
 
 以下をそのまま次のエージェントに渡す。
 
@@ -10,7 +10,8 @@
 2. 現在の状態
    - HDR 表示は、表示エリア全体を覆う 1 つの子ウィンドウ `HdrViewPresenter` だけで描く（下の「いまの仕組み」）。
    - 実機で確認済み: ページ送りの黒と暗転の解消、先読みによるページ移動から Present まで 3〜7ms、広色域とゲインマップ、Windows の「SDR コンテンツの明るさ」への追従、表示エリアの別ウィンドウ化、モニターの移動、Windows の HDR の切り替え、DPI の変化、HDR でないモニターでの SDR の出力。
-   - ここまでの作業は、すべてコミット `0e9743751` までに入っている。コミットは依頼者が行うので、エージェントはコミットしない。git のインデックスも触らない。
+   - 起動の高速化（2026-12-17）: R2R 版で、起動から `StartupLog.Finish` まで 1684ms → 1093ms（作業前のコミット `c6fe59bf4` の版と交互に 15 回ずつ起動した中央値）。依頼者が体感と表示を確認済み。仕組みは下の「起動の高速化」。
+   - HDR 表示の作業は、すべてコミット `0e9743751` までに入っている。コミットは依頼者が行うので、エージェントはコミットしない。git のインデックスも触らない。
 3. 守ること
    - ページ送りで、子ウィンドウの表示・非表示、重なり順、位置を変えない。画面の切り替えは、同じスワップチェーンへの Present 1 回で行う。
    - 次のページのテクスチャがそろうまで Present しない（前の絵を出したままにする）。準備のできていない絵や、SDR を先に出してから HDR にする表示はしない。watchdog などで表示を強制しない。
@@ -19,13 +20,25 @@
    - UI スレッドでテクスチャを作らない。テクスチャを捨てるのは UI スレッドだけにする（描画の途中で捨てないため）。
    - シェーダーのソースには ASCII 以外の文字を入れない（日本語のコメントがあるとコンパイラに渡る長さがずれ、`X3000: unexpected end of file` で失敗する）。
    - コードのコメントは自然な日本語にする（依頼者の CLAUDE.md の方針）。
+   - 起動中に GPU のデバイスを作る処理（`StartupRenderWarmUp`、`TrueHdrPresentationProbe`）を同時に走らせない。UI スレッドで GPU のデバイスを作ったり、シェーダーをコンパイルしたりしない（下の「起動の高速化」）。
+   - 起動時間は R2R 版で測る。Debug や R2R 無しの Release は JIT の分が大きく出て、削るべき場所を見誤る。
    - 依頼者のモニター（INNOCN GA32V1M、mini-LED。HDR 表示中はローカルディミングを完全には切れない）では、「次の画像が暗く出てから安定する」見え方がある。`HDROUT` で PC の出力の明るさが最初から一定なら、モニター側の反応として追わない。
 4. 次の作業（依頼者に優先順位を確認してから始める。決まらなければ上から）
    1. 背景の実機確認。2026-12-16 に、市松模様、カスタム（画像）の背景、透過画像の下のページの背景（`PageBackgroundSource`）を子ウィンドウで描くようにした（下の「背景」）。ビルドとシェーダーのコンパイル（`fxc`）までは確かめたが、実機ではまだ見ていない。確かめること: 背景の種類ごと（黒、白、自動、チェック、チェック（暗）、カスタムの単色、カスタムの画像のタイル・Fill・Uniform・UniformToFill）に、HDR 表示のオンとオフで見え方がそろうか。透過画像の下のページの背景（単色、格子模様）がズームや回転に付いてくるか。表示エリアの別ウィンドウ化、DPI の変化、スライダーなどを自動で隠さないとき（表示エリアの余白、`MainViewMargin`）に、模様の位置がずれないか。
    2. 片付け（残り）。`PageFrameContainer` の切り替え用の差し替え先 `_transitionContentControl`（新しい中身を不透明度 0 で重ねておき、読み込みの 120ms 後に入れ替える）は、旧方式のときにこのフォークで足したもので、upstream には無い。HDR 表示では使っていない（`AttachContent` と `EndContentTransition` の HDR の分岐）。SDR でも要らなければ、差し替え先ごと外して upstream と同じ入れ替え方に戻せる。外すなら、HDR 表示のオフでページ送り（フェードあり・なし）、パノラマ、ブックの切り替えを実機で確かめる。
       - 2026-12-16 に済んだもの: CPU の合成（`UltraHdrImageProcessor.TryCreateHdrBitmap` と、それだけが使うキャッシュ、`BitmapPictureSource` の `_cachedHdrBitmap` など）、`Extract-HdrTimeline.ps1` の出なくなったタグ、`PageFrameContainer.FadeIn` / `FadeOut` の HDR の分岐（HDR 表示では呼ばれないため）。`SetStable` と `AttachContent` / `EndContentTransition` の HDR の分岐は今の仕組みでも要るので残し、理由を下の「ページの表示まわりの HDR の分岐」に書いた。
+   3. 起動の高速化の続き。残りの重い区間（R2R 版、2026-12-17）は、`App ctor` まで（ランタイムの起動）と `App.xaml` で約 230ms、`MainWindow` の XAML で約 100ms（`MenuBarView.InitializeComponent` 30ms、`AddressBarView.InitializeComponent` 45ms）、`Show begin` から `OnSourceInitialized enter` まで約 120ms（最初のレイアウト）、`Show end` から `ContentRendered` まで約 30〜40ms（描画の待ち）。どれも WPF の部品を作る処理なので、見えていない部品をあとで作るような画面の作りの変更になる。どこまで変えてよいか依頼者に確かめてから始める。
+      - `App.xaml` は ResourceDictionary ごとに測った（合計 60ms、`NVStyles` 14ms、`NVTheme` 19ms、`Generic` 15ms ほか）。飛び抜けて重いものは無い。
+      - 設定の JSON の型情報の準備（`UserSettingTools.WarmUpDeserializer`、別スレッドで約 150ms）は、`System.Text.Json` のソース生成（`JsonSerializerContext`）にすればさらに縮むはず。設定ファイルの読み書きの仕組みが変わるので、依頼者にまだ相談していない。
 5. ビルド
-   - WSL から `dotnet.exe build NeeView/NeeView.csproj -c Debug -p:Platform=x64 -p:BuildProjectReferences=false -nologo -v minimal`。依存も含めたビルドは、SevenZip が `netstandard2.0` のエラーを出すことがある。
+   - WSL から `dotnet.exe build NeeView/NeeView.csproj -c Debug -p:Platform=x64 -p:BuildProjectReferences=false -nologo -v minimal`。依存も含めたビルドは、SevenZip が `netstandard2.0` のエラーを出すことがある（`dotnet.exe build NeeView.sln -c Debug -p:Platform=x64` なら通る）。
+   - 起動時間を測る R2R 版（配布と同じ設定）: `dotnet.exe publish NeeView/NeeView.csproj -p:PublishProfile=FolderProfile-x64.pubxml -c Release -o 'D:\Node\NeeViewHDR\artifacts\r2r-startup'`。`Profile` フォルダーは publish で消えないので、設定は残る。
+   - 起動時間の計測（WSL から。どれも `artifacts/` の下で、git には入らない）
+     - `artifacts/startup-bench.ps1`: 起動し、ログに `StartupLog.Finish` が出たら 3 秒待って `CloseMainWindow` で閉じる、を指定の回数くり返す。
+     - `artifacts/bench-tools/run.sh <名前> <回数>`: publish してから続けて起動し、ログを `Profile/bench/Log-<名前>.txt` へ移す。ログは追記式なので、計測ごとに移す。
+     - `artifacts/bench-tools/ab.sh <名前> <回数>`: `artifacts/r2r-startup-a` と `artifacts/r2r-startup` を 1 回ずつ交互に起動する。依頼者の PC はほかのアプリで CPU の使用率が揺れ、続けて測ると ±100ms 以上ぶれるので、差が小さいときはこちらで 15 回ずつ測り、中央値で比べる。
+     - `artifacts/bench-tools/agg.py <ログ> 1`: 1 回目（キャッシュが冷えている）を除いた区間ごとの中央値。`cmp.py <ログA> <ログB>`: 2 つのログで 12ms 以上違う区間。
+     - `artifacts/baseline-src`: 作業前のコミット `c6fe59bf4` のソース。比べるときのビルド元。
 6. 実機確認
    - 手元では HDR の画面を見られないので、確認は依頼者に頼む。起動の仕方（実行ファイルのフォルダーで PowerShell から）:
      ```powershell
@@ -42,6 +55,8 @@
    - `HDRWIN: settext handled`。ページ送りのあいだに `visible-removed` が出たら、タイトルの対策が効いていない。
    - `HDR: UltraHdr metadata ...`、`HDR: UltraHdr gain-map jpeg foundBy=...`、`HDR: Wide gamut source ...`（画像の読み込み）。
    - `tools/HdrDiag/Extract-HdrTimeline.ps1` で上のタグの行を抜き出せる。
+   - `[Startup] <時刻>ms (+<差分>ms) <ラベル> [jit= gc= pause= alloc= cpu= pcpu=] t=<スレッド>`: 起動時間の計測（`StartupLog`、Release でも出る）。時刻はプロセスの開始から。`(span <時間>ms)` は区間の長さで、差分の基準を動かさない。`jit` `gc` `pause` `alloc` `pcpu` はプロセス全体の累計、`cpu` はその行を出したスレッドの CPU 時間（15ms 単位）。差分が大きいのに `cpu` が増えていなければ、そのスレッドは待っていた。`pcpu` だけ増えていれば、ほかのスレッドを待っていた。ログファイルの準備前の行はためておき、`App.Startup: TraceListener ready` の前にまとめて出す。
+   - `[Startup] ... (span ...) Dispatcher[depth=] priority= op=`: 起動中に UI スレッドで 8ms 以上かかった Dispatcher の処理（`StartupDispatcherProbe`）。入れ子の内側の時間は外側にも含まれる。
 
 ## いまの仕組み（要点と理由）
 
@@ -100,6 +115,22 @@
 - 読み込み前に作ったページ要素は、大きさとして直前のページの大きさ（`PageContent.UndefinedSize`）を仮に持つ。`ViewContent.LoadViewSourceAsync` は、そのあいだ（`PageDataSource.PictureInfo` が null）は要求サイズを `Size.Empty`（元の大きさ）にする。仮の大きさで作ると、先読みの外へ飛んだとき（Home キーなど）に縦横比の違う引き伸ばされた絵ができ、子ウィンドウはビットマップの縦横比で描くので、横長の画像が一瞬縦長に出た。
 - このフォークでは `PageFrameContainerFactory.Update` が別ページでも `PageFrameContent` を使い回す（upstream は `IsMatch` のときだけ）。そのため `PageFrameTransformAccessor.SetSourceKey` でズーム・パンのキーを付け替え、`ResetPerSlotTransform` で前のページのズーム・パンを消している。
 
+### 起動の高速化
+- 起動時間の計測は `StartupLog`（`Mark` は直前の行からの差分、`Span` は区間の長さ）と `StartupDispatcherProbe`。マークは起動の各段階に入っていて、`StartupLog.Finish`（`MainWindow` の `ContentRendered` の終わり）のあとは何も出さない。ラベルの文字列を作る手間を省くときは `StartupLog.IsEnabled` を見る。
+- `App` のコンストラクター（いちばん早く動くところ）で、次の順に始める。
+  1. `StartupGCSuppressor.Start`: 起動のあいだ GC を止める（`GC.TryStartNoGCRegion`、96MB）。起動中の確保は 36MB ほどで、止めないと GC が 2 回起きて 30ms ほど止まっていた。`StartupLog.Finish` の前に戻す。確保が 96MB を超えたら自動で解除され、普段どおり GC が動く。
+  2. `AppSettings.Current` を読む。`AppSettings` は設定のデシリアライズと同じ `JsonSerializerOptions` を使うので、次の事前準備と同時に読むと JSON の処理の準備を取り合って遅くなる。ここで失敗したら、あとで使うときにもう一度読み、そこで例外になる。
+  3. `UserSettingTools.WarmUpDeserializer` を別スレッドで始める（`UserSetting` の型情報の準備。R2R でも JSON のライブラリのジェネリックを NeeView の型で使う分は前もって作れず、JIT になる）。`UserSetting` と `Config` のプロパティの型ごとに、最大 4 スレッドで並行して作る。
+     - `CreateDeserializeOptions` で `MakeReadOnly(populateMissingResolver: true)` を呼んでおく。確定前のオプションでは `GetTypeInfo` が `TypeInfoResolver` 無しで失敗する。以前は `AppSettings` が先にオプションを使っていたおかげで、たまたま準備が効いていた。
+  4. `StartupRenderWarmUp.Start`: WPF の描画の準備。WPF はウィンドウを初めて表示するとき、最初の描画が終わるまで UI スレッドを待たせる。最初の描画では描画用スレッドが GPU デバイスを作るので、メインウィンドウの最初の `SetWindowPlacement`（`SW_RESTORE` で表示される）で 150ms ほど止まっていた（UI スレッドの `cpu` は増えず、`pcpu` だけ増える）。そこで別の STA スレッドで透明な 1x1 のウィンドウ（`HwndSource`、主ディスプレイの (0,0)、`WS_EX_LAYERED` / `TRANSPARENT` / `TOOLWINDOW` / `NOACTIVATE`）を表示し、デバイスを先に作らせる。画面と重ならないウィンドウは描画されないことがあるので、画面の中に置いている。デバイスは使うウィンドウが無くなると捨てられることがあるので、`ContentRendered` で `Stop` するまで閉じない。ソフトウェアレンダリングの設定のときは行わない。
+- `App.InitializeAsync` で始める別スレッドの処理
+  - `TrueHdrPresentationProbe`（`D3D11CreateDevice` に 170ms ほどかかる）: `StartupRenderWarmUp.WhenFirstRendered` のあとに始める。描画の準備と同時に GPU デバイスを作ると、互いに遅くなっていた（準備の最初の描画が 60ms ほど遅れ、それを UI スレッドが `MainWindow` の XAML の読み込みの頭で待っていた）。`Capability` や `WaitAsync` を確認の前に呼んだときは、その場で確認を始めて待つ。`MainWindow` の `ContentRendered` は `WaitAsync` を待ってから `HdrSharedDevice.Prewarm` / `ReleaseRetainedIfUnused` を呼ぶ（確認より先に `ReleaseRetainedIfUnused` を呼ぶと、あとで `TryAdopt` されたデバイスが残ってしまうため）。
+  - `HdrViewPresenter.PrecompileShaders`: HLSL のコンパイル（70ms ほど）を先に済ませる。以前は `BuildWindowCore` の `CreatePipeline` で、メインウィンドウの最初のレイアウトの途中（`MainView` が見た目の木につながるとき）に UI スレッドで行っていた。`CreatePipeline` は `GetShaderByteCode` で結果を受け取る。コンパイルの失敗は、そこで例外として `CreatePipeline` の `catch` に届く。
+  - `Database.Current`（`Cache.db`、開くのに 40〜90ms）: `UserSettingTools.Restore` のあと（場所が設定で決まるため）に開いておく。起動の最後に本棚がフォルダーの設定を引くとき（`FileResolver.GetOldPath`）に使う。
+- `QuerySchemeExtensions.GetScheme` は `ToLowerInvariant()` を使う。カルチャー付きの `ToLower()` は、初回にそのカルチャーで大文字小文字を無視した比較を 1 回行うため（ASCII の大文字小文字が普通どおりかの確認）、日本語の照合の準備で 100ms ほどかかっていた。起動中にカルチャー付きの文字列の比較を足すと、同じだけかかる。
+- 準備が間に合わずに待ったときは、ログに `TrueHdrPresentationProbe.Capability: wait`、`HdrViewPresenter.GetShaderByteCode: wait` が出る。
+- 試して効かなかったこと: UI スレッドの描画の仕組みを先に作るため `App` のコンストラクターで `RenderCapability.Tier` を読む（そこで 126ms 待ち、全体では遅くなった）。
+
 ### スイッチ（環境変数 / AppContext）
 - `NEEVIEW_HDR_OUTPUT_PROBE` / `NeeView.HdrOutputProbe`: 画面に送られた絵の記録（`HDROUT`、Desktop Duplication）。DWM の動きが少し変わる可能性がある。
 - `NEEVIEW_HDR_SKIP_HDR10_METADATA` / `NeeView.HdrSkipHdr10Metadata`: HDR10 のメタデータを設定しない。
@@ -120,3 +151,5 @@
 - 親の `WS_CLIPCHILDREN` を外すと、ほかの子ウィンドウ（動画再生など）の上に WPF が描くおそれがある。依頼者は動画再生を使わないので許容。
 - `HDROUT`: 回転させたモニター（依頼者の `DISPLAY2` は `Rotate270`）で 5 点の上下の順番が合っているかは確かめていない。最小化しているあいだは `output not found` が 500ms ごとに出る。
 - 起動中（画像を出す前）に `HDRWIN: visible-removed` が 2 回出る理由は確かめていない。見た目への影響は無い。
+- `UserSettingTools.WarmUpDeserializer` の並行化は、準備そのものを 250ms から 156ms に縮めたが、入れた時点では起動の完了までの時間に差が出なかった（そのときは描画の準備の待ちに追いつかれていた）。そのあと `TrueHdrPresentationProbe` の開始を遅らせてその待ちは無くなったが、並行化だけを外して比べ直してはいない。
+- `StartupRenderWarmUp` の 1x1 のウィンドウは主ディスプレイに置くので、メインウィンドウが別の GPU につながったモニターに出る構成では、先に作ったデバイスが使われない可能性がある。確かめていない。依頼者の環境では、起動したときの表示に問題が無いことを確認済み。

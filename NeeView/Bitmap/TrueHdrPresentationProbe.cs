@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Threading.Tasks;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -21,15 +22,61 @@ namespace NeeView
     /// <summary>
     /// 真HDRスワップチェーン実装に必要なD3D11/DXGI機能を起動時に確認する。
     /// </summary>
+    /// <remarks>
+    /// D3D11 のデバイスの作成に 170ms ほどかかるので、起動処理を待たせないよう別のスレッドで確認する。
+    /// 確認が終わる前に <see cref="Capability"/> を読んだときは、終わるまで待つ。
+    /// 確認を始める前に読んだときは、その場で確認を始めて待つ。
+    /// </remarks>
     internal static class TrueHdrPresentationProbe
     {
-        public static TrueHdrPresentationCapability Capability { get; private set; }
+        private static readonly System.Threading.Lock _lock = new();
+        private static Task<TrueHdrPresentationCapability>? _task;
 
+        /// <summary>
+        /// 確認の結果。確認が終わっていなければ、終わるまで待つ
+        /// </summary>
+        public static TrueHdrPresentationCapability Capability
+        {
+            get
+            {
+                var task = EnsureStarted();
+                if (!task.IsCompleted)
+                {
+                    using var span = StartupLog.Span("TrueHdrPresentationProbe.Capability: wait");
+                    task.Wait();
+                }
+                return task.GetAwaiter().GetResult();
+            }
+        }
+
+        /// <summary>
+        /// 確認の完了を待つ。確認を始めていなければ、ここで始める
+        /// </summary>
+        public static Task WaitAsync()
+        {
+            return EnsureStarted();
+        }
+
+        /// <summary>
+        /// 別のスレッドで確認を始める。2 回目以降の呼び出しでは何もしない
+        /// </summary>
         public static void Initialize()
         {
-            using var span = StartupLog.Span("TrueHdrPresentationProbe.Initialize");
-            Capability = Probe();
-            Trace.WriteLine($"HDR: TrueHDR probe ready={Capability.IsReadyForSwapChainPath}, detail={Capability.Detail}");
+            EnsureStarted();
+        }
+
+        private static Task<TrueHdrPresentationCapability> EnsureStarted()
+        {
+            lock (_lock)
+            {
+                return _task ??= Task.Run(() =>
+                {
+                    using var span = StartupLog.Span("TrueHdrPresentationProbe.Probe (background)");
+                    var capability = Probe();
+                    Trace.WriteLine($"HDR: TrueHDR probe ready={capability.IsReadyForSwapChainPath}, detail={capability.Detail}");
+                    return capability;
+                });
+            }
         }
 
         private static TrueHdrPresentationCapability Probe()

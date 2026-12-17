@@ -113,7 +113,9 @@ namespace NeeView
             var match = _schemeRegex.Match(path);
             if (match.Success)
             {
-                if (_parseMap.TryGetValue(match.Groups[1].Value.ToLower(), out var scheme))
+                // NOTE: スキーム名は ASCII なので ToLowerInvariant() で足りる。
+                // カルチャー付きの ToLower() は、初回にそのカルチャーの文字列比較の準備をするため、起動時に 100ms ほどかかっていた
+                if (_parseMap.TryGetValue(match.Groups[1].Value.ToLowerInvariant(), out var scheme))
                 {
                     return scheme;
                 }

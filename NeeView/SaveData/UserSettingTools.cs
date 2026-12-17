@@ -2,10 +2,13 @@
 using NeeView.Runtime.LayoutPanel;
 using NeeView.Text.Json;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Threading.Tasks;
 
 namespace NeeView
 {
@@ -233,15 +236,50 @@ namespace NeeView
             try
             {
                 using var span = StartupLog.Span("UserSettingTools.WarmUpDeserializer (background)");
-                _ = GetDeserializeOptions().GetTypeInfo(typeof(UserSetting));
+                var options = GetDeserializeOptions();
+
+                // NOTE: 型情報は入れ子の型の分まで 1 つのスレッドで順に作られ、250ms ほどかかる。
+                // 子の型 (Config の各設定など) の型情報を複数のスレッドで先に作り、並行して進める。
+                // 型情報のキャッシュは複数のスレッドから同時に使ってよい。
+                var types = GetWarmUpTypes();
+                var parallelOptions = new ParallelOptions() { MaxDegreeOfParallelism = Math.Clamp(System.Environment.ProcessorCount / 2, 1, 4) };
+                Parallel.ForEach(types, parallelOptions, type =>
+                {
+                    try
+                    {
+                        _ = options.GetTypeInfo(type);
+                    }
+                    catch
+                    {
+                        // 型ごとの事前準備なので、失敗しても無視する
+                    }
+                });
+                StartupLog.Mark($"UserSettingTools.WarmUpDeserializer: {types.Count} types done (parallel={parallelOptions.MaxDegreeOfParallelism})");
+
+                _ = options.GetTypeInfo(typeof(UserSetting));
             }
             catch (Exception ex)
             {
                 // 事前準備なので失敗しても無視する。本番の読み込みで改めて例外になる
                 Trace.WriteLine($"UserSettingTools.WarmUpDeserializer: {ex.Message}");
+                // ログファイルの準備前に失敗すると Trace の出力は残らないので、起動時間の計測ログにも出す
+                StartupLog.Mark($"UserSettingTools.WarmUpDeserializer failed: {ex.GetType().Name}: {ex.Message}");
             }
         }
 
+
+        /// <summary>
+        /// 事前準備で型情報を先に作る型。UserSetting と Config のプロパティの型
+        /// </summary>
+        private static List<Type> GetWarmUpTypes()
+        {
+            return new[] { typeof(UserSetting), typeof(Config) }
+                .SelectMany(e => e.GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance))
+                .Select(e => Nullable.GetUnderlyingType(e.PropertyType) ?? e.PropertyType)
+                .Where(e => e.IsClass && e != typeof(string) && e != typeof(Config))
+                .Distinct()
+                .ToList();
+        }
 
         /// <summary>
         /// 設定シリアライズ用オプション
@@ -277,6 +315,10 @@ namespace NeeView
         private static JsonSerializerOptions CreateDeserializeOptions()
         {
             var options = CreateCommonSerializerOptions();
+
+            // NOTE: JsonSerializer が初回の使用時に行う確定 (標準の TypeInfoResolver の設定) を、ここで済ませる。
+            // 確定前の GetTypeInfo() は TypeInfoResolver が無いため失敗し、WarmUpDeserializer の事前準備が効かなくなる。
+            options.MakeReadOnly(populateMissingResolver: true);
 
             return options;
         }

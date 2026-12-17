@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime;
+using System.Runtime.InteropServices;
 
 namespace NeeView
 {
@@ -13,6 +14,8 @@ namespace NeeView
     /// ログファイルの出力先が決まる前に書いた行は手元にためておき、<see cref="AttachOutput"/> でまとめて出力する。
     /// 各行の末尾には、プロセス全体の JIT と GC の累計を付ける。
     /// 区間の差分が大きいのに JIT の増分が小さいときは、GC の停止時間 (pause) が増えていないかを見る。
+    /// cpu は出力したスレッドだけの CPU 時間で、差分ほど増えていなければ、そのスレッドは何かを待っていた。
+    /// pcpu はプロセス全体の CPU 時間、alloc はプロセス全体でこれまでに確保したメモリの量になる。
     /// </remarks>
     public static class StartupLog
     {
@@ -24,6 +27,12 @@ namespace NeeView
         private static List<string>? _pending = new();
         private static long _lastMs;
         private static volatile bool _isFinished;
+
+        /// <summary>
+        /// 計測中か。<see cref="Finish"/> のあとは false になる。
+        /// ラベルの文字列を作る手間を、計測が終わったあとに省くために使う
+        /// </summary>
+        public static bool IsEnabled => !_isFinished;
 
         /// <summary>
         /// 起動完了。以降のログ出力を止める
@@ -122,8 +131,43 @@ namespace NeeView
         /// </summary>
         private static string GetRuntimeText()
         {
-            return $"[jit={JitInfo.GetCompilationTime().TotalMilliseconds:F0}ms/{JitInfo.GetCompiledMethodCount()}m gc={GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)} pause={GC.GetTotalPauseDuration().TotalMilliseconds:F0}ms]";
+            return $"[jit={JitInfo.GetCompilationTime().TotalMilliseconds:F0}ms/{JitInfo.GetCompiledMethodCount()}m gc={GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)} pause={GC.GetTotalPauseDuration().TotalMilliseconds:F0}ms alloc={GC.GetTotalAllocatedBytes() / (1024 * 1024)}MB cpu={GetCurrentThreadCpuMilliseconds():F0}ms pcpu={GetProcessCpuMilliseconds():F0}ms]";
         }
+
+        /// <summary>
+        /// プロセス全体が CPU を使った時間 (全スレッドのユーザーとカーネルの合計)。
+        /// cpu が増えずに pcpu だけ増えていれば、出力したスレッドはほかのスレッドの処理を待っていたことになる
+        /// </summary>
+        private static double GetProcessCpuMilliseconds()
+        {
+            if (!GetProcessTimes(GetCurrentProcess(), out _, out _, out var kernel, out var user)) return 0;
+            return (kernel + user) / 10_000.0;
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetProcessTimes(IntPtr hProcess, out long creationTime, out long exitTime, out long kernelTime, out long userTime);
+
+        /// <summary>
+        /// 出力したスレッドが CPU を使った時間 (ユーザーとカーネルの合計)。
+        /// 区間の差分に比べて増えていなければ、そのスレッドは計算ではなく何かを待っていたことになる
+        /// </summary>
+        private static double GetCurrentThreadCpuMilliseconds()
+        {
+            if (!GetThreadTimes(GetCurrentThread(), out _, out _, out var kernel, out var user)) return 0;
+            // FILETIME は 100ns 単位
+            return (kernel + user) / 10_000.0;
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentThread();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetThreadTimes(IntPtr hThread, out long creationTime, out long exitTime, out long kernelTime, out long userTime);
 
         private static long GetProcessOffsetMs()
         {

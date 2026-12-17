@@ -33,6 +33,51 @@ namespace NeeView
         private readonly AppProcess _appProcess = new();
 
 
+        public App()
+        {
+            StartupLog.Mark("App ctor");
+
+            // 起動のあいだ GC を止める。起動中の確保は 40MB ほどで、GC が 2 回起きて 30ms ほど止まっていた
+            StartupGCSuppressor.Start();
+
+            // AppSettings は設定デシリアライズと同じ JsonSerializerOptions を使う。
+            // 事前準備と同時に読むと JSON の処理の準備を取り合って遅くなるので、先に読んでおく。
+            // ここで失敗したときは、あとで使うときにもう一度読み、そこで例外になる。
+            try
+            {
+                _ = AppSettings.Current;
+            }
+            catch (Exception ex)
+            {
+                StartupLog.Mark($"App ctor: AppSettings failed: {ex.Message}");
+            }
+            StartupLog.Mark("App ctor: AppSettings loaded");
+
+            // 設定デシリアライズの事前準備 (別スレッド)
+            // NOTE: 200ms ほどかかり、設定の読み込みがこの完了を待つことになる。
+            // App.xaml のリソースの読み込み (InitializeComponent) と並行して進められるよう、いちばん早いここで始める。
+            _ = Task.Run(UserSettingTools.WarmUpDeserializer);
+
+            // WPF の描画の準備を別のスレッドで先に済ませる。ソフトウェアレンダリングのときは GPU を使わないので行わない
+            if (!IsSoftwareRenderingRequested())
+            {
+                StartupRenderWarmUp.Start();
+            }
+        }
+
+        private static bool IsSoftwareRenderingRequested()
+        {
+            try
+            {
+                return AppSettings.Current.SoftwareRendering;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+
         /// <summary>
         /// オプション設定
         /// </summary>
@@ -227,17 +272,20 @@ namespace NeeView
                 await WaitForProcessExitAsync(pid);
             }
 
-            // 設定デシリアライズの事前準備 (別スレッド)
-            _ = Task.Run(UserSettingTools.WarmUpDeserializer);
-
             // AnimatedImage ライブラリ初期化
             Trace.WriteLine("Initialize AnimatedImage");
             AnimatedImageChecker.InitializeLibrary();
             StartupLog.Mark("App.InitializeAsync: AnimatedImage done");
 
+            // 別のスレッドで確認を始める。結果は使うときに待つ
+            // NOTE: 描画の準備 (StartupRenderWarmUp) も GPU デバイスを作るので、同時に作ると互いに遅くなる。
+            // 準備の最初の描画が終わってから始める。それより前に結果を読まれたときは、その場で始まる。
             Trace.WriteLine("Initialize TrueHDR probe");
-            TrueHdrPresentationProbe.Initialize();
-            StartupLog.Mark("App.InitializeAsync: TrueHDR probe done");
+            _ = StartupRenderWarmUp.WhenFirstRendered.ContinueWith(_ => TrueHdrPresentationProbe.Initialize(), TaskScheduler.Default);
+            StartupLog.Mark("App.InitializeAsync: TrueHDR probe scheduled");
+
+            // HDR 表示のシェーダーのコンパイルを別のスレッドで始める。結果はメインウィンドウの表示のときに使う
+            HdrViewPresenter.PrecompileShaders();
 
             // APPXデータフォルダ移動 (ver.38)
             Trace.WriteLine("Correct LocalAppDataFolder (v38.0)");
@@ -313,6 +361,21 @@ namespace NeeView
             StartupLog.Mark("App.InitializeAsync: SaveData.SetUserSettingFileStamp done");
             UserSettingTools.Restore(setting, UserSettingLoadOption.ReplaceConfig);
             StartupLog.Mark("App.InitializeAsync: UserSettingTools.Restore done");
+
+            // Cache.db を別スレッドで開いておく。開くのに 40ms ほどかかり、起動の最後に本棚がフォルダー設定を引くときに使う。
+            // 場所が設定で決まるので、設定の反映後に行う。失敗したときは、使うときにもう一度開き、そこで例外になる。
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    using var span = StartupLog.Span("Database.Current (background)");
+                    _ = Database.Current;
+                }
+                catch (Exception ex)
+                {
+                    StartupLog.Mark($"Database.Current (background) failed: {ex.Message}");
+                }
+            });
 
             // fix language
             if (_option.Language is null)
