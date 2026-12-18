@@ -1160,22 +1160,23 @@ namespace NeeView
         /// 画像のテクスチャを先に作っておくよう頼む。どのスレッドから呼んでもよい。
         /// 画像のデコードが終わったところで呼ぶと、ページが表示されるときには用意できている。
         /// </summary>
-        public static void RequestPrefetch(BitmapSource bitmap, string? payloadKey, string label)
+        /// <param name="page">画像のページ。ブックのページでなければ null</param>
+        public static void RequestPrefetch(BitmapSource bitmap, string? payloadKey, string label, PageContent? page)
         {
             if (!IsPresenterModeActive)
             {
                 return;
             }
 
-            Current?._textureCache.Request(bitmap, payloadKey, label, demand: false);
+            Current?._textureCache.Request(bitmap, payloadKey, label, demand: false, page);
         }
 
         /// <summary>
         /// 表示に使う画像のテクスチャを作るよう頼む。先読みより先に作る。
         /// </summary>
-        public void RequestTexture(BitmapSource bitmap, string? payloadKey, string label)
+        public void RequestTexture(BitmapSource bitmap, string? payloadKey, string label, PageContent? page = null)
         {
-            _textureCache.Request(bitmap, payloadKey, label, demand: true);
+            _textureCache.Request(bitmap, payloadKey, label, demand: true, page);
         }
 
         private void TextureCache_Uploaded()
@@ -1188,9 +1189,32 @@ namespace NeeView
                     return;
                 }
 
-                _textureCache.Trim();
+                TrimTextures();
+                _textureCache.WriteMemory("upload");
                 RequestRender("upload");
             });
+        }
+
+        /// <summary>
+        /// 上限を超えたテクスチャを捨てる。UI スレッドで呼ぶ。
+        /// </summary>
+        /// <remarks>
+        /// D3D11 は、Release されたテクスチャのメモリを、すぐには返さない（GPU が使い終わったかを確かめてから返す、遅延破棄）。
+        /// 確かめるのは描画の命令を GPU に送るとき（Flush、Present）なので、ページ送りでしか描かないこの子ウィンドウでは、
+        /// 捨てた分が返らずに 1GB 以上たまることがあった。捨てたときは、描画のパイプラインから画像を外して Flush する（0.1ms ほど）。
+        /// IDXGIDevice3.Trim も足すと 50〜90MB ほど減るが、UI スレッドで 2〜15ms かかり、次のテクスチャを作るのも遅くなる（17ms から 22ms）ので行わない。
+        /// </remarks>
+        private void TrimTextures()
+        {
+            var evicted = _textureCache.Trim();
+            if (!evicted || _context is null || _device is null)
+            {
+                return;
+            }
+
+            _context.PSSetShaderResources(0, new ID3D11ShaderResourceView[4]);
+            _context.Flush();
+            _textureCache.WriteMemory("release");
         }
 
         private void Background_BackgroundChanged(object? sender, EventArgs e)
@@ -1459,7 +1483,8 @@ namespace NeeView
 
             // 表示中の絵が使っているテクスチャは捨てない。
             _textureCache.Pin(backgroundTexture is null ? textures : textures.Append(backgroundTexture));
-            _textureCache.Trim();
+            _textureCache.SetCurrentPages(scene.Select(e => e.Control.PageContent));
+            TrimTextures();
             var perfTexture = HdrPerfLog.Now;
 
             if (outputDirty)
@@ -2813,6 +2838,13 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     /// 前のページに戻ったときに作り直さずに済むよう、いくつか残しておく。
     /// 画像は弱い参照で持ち、使われなくなった画像のテクスチャは捨てる。
     /// </summary>
+    /// <remarks>
+    /// 上限を超えたときは、表示中のページから遠いページのテクスチャから捨てる。
+    /// 先読みは表示中のページに近い順に届くので、作った順（古い順）に捨てると、次に表示するページから捨ててしまう。
+    /// 先読みのページ数（PreLoadSize）が上限より多いと、先読みしたテクスチャが表示の前にすべて捨てられ、ページ送りのたびに作り直していた。
+    /// 上限に達しているときに、残っているどのテクスチャよりも遠いページの先読みが届いたら、作らずに後回しにする（IsDeferred）。
+    /// 表示中のページが変わったら、後回しにしたものを近い順に作り直す。
+    /// </remarks>
     internal sealed class HdrViewTextureCache
     {
         // 残しておく数と大きさの上限
@@ -2839,6 +2871,23 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             public bool IsFailed { get; set; }
             public long LastUsed { get; set; }
             public long RequestedAt { get; set; }
+
+            /// <summary>
+            /// 画像のページ。分からなければ null。ページの番号は並べ替えで変わるので、使うときに読む。
+            /// </summary>
+            public WeakReference<PageContent>? Page { get; set; }
+
+            public int PageIndex => Page is not null && Page.TryGetTarget(out var page) ? page.Index : -1;
+
+            /// <summary>
+            /// 表示に必要なものとして頼まれた。先読みより先に作り、上限を理由に後回しにしない。
+            /// </summary>
+            public bool IsDemand { get; set; }
+
+            /// <summary>
+            /// 先読みを、上限に達していたので作らずに後回しにした。
+            /// </summary>
+            public bool IsDeferred { get; set; }
         }
 
         private readonly object _lock = new();
@@ -2850,6 +2899,14 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         private bool _isWorkerRunning;
         private int _version;
         private long _clock;
+
+        // 表示中のページの番号の範囲。分からなければ -1。
+        private int _currentFirst = -1;
+        private int _currentLast = -1;
+
+        // 表示中のページのブック。ほかのブックのページは、最も遠いものとして扱う。
+        // 閉じたブックを残さないよう、弱い参照で持つ。
+        private WeakReference<BookMemoryService>? _currentBook;
 
         // デバイスが使えなくなったことに作業用のスレッドが気づいたとき true。SetDeviceで新しいデバイスを渡すまで、テクスチャを作らない。
         private bool _isDeviceLost;
@@ -2886,7 +2943,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         /// テクスチャを作るよう頼む。すでにある、または作っている途中なら何もしない。
         /// 表示に必要なもの（demand）は、先読みより先に作る。
         /// </summary>
-        public void Request(BitmapSource bitmap, string? payloadKey, string label, bool demand)
+        public void Request(BitmapSource bitmap, string? payloadKey, string label, bool demand, PageContent? page = null)
         {
             if (!bitmap.IsFrozen)
             {
@@ -2908,7 +2965,24 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                     entry = new Entry(bitmap, payloadKey, label, demand ? "demand" : "prefetch") { RequestedAt = HdrPerfLog.Now };
                     _entries.Add(entry);
                 }
-                else if (entry.Texture is not null || entry.IsUploading || entry.IsFailed)
+
+                if (page is not null)
+                {
+                    entry.Page = new WeakReference<PageContent>(page);
+                }
+
+                if (demand)
+                {
+                    entry.IsDemand = true;
+                    entry.IsDeferred = false;
+                }
+                else if (entry.IsDeferred)
+                {
+                    // 後回しにしたものは、表示中のページが変わったときに作り直す。
+                    return;
+                }
+
+                if (entry.Texture is not null || entry.IsUploading || entry.IsFailed)
                 {
                     if (demand)
                     {
@@ -2928,22 +3002,157 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                     return;
                 }
 
-                entry.IsQueued = true;
-                if (demand)
+                Enqueue(entry, demand);
+            }
+        }
+
+        private void Enqueue(Entry entry, bool first)
+        {
+            entry.IsQueued = true;
+            if (first)
+            {
+                _queue.AddFirst(entry);
+            }
+            else
+            {
+                _queue.AddLast(entry);
+            }
+
+            if (!_isWorkerRunning)
+            {
+                _isWorkerRunning = true;
+                System.Threading.Tasks.Task.Run(RunWorker);
+            }
+        }
+
+        /// <summary>
+        /// 表示中のページを伝える。UI スレッドで呼ぶ。
+        /// 変わったときは、後回しにしていた先読みを作り直すよう頼む（近いものから作るかどうかは作業用のスレッドで決める）。
+        /// </summary>
+        public void SetCurrentPages(IEnumerable<PageContent> pages)
+        {
+            var first = -1;
+            var last = -1;
+            BookMemoryService? book = null;
+            foreach (var page in pages)
+            {
+                var index = page.Index;
+                first = first < 0 ? index : Math.Min(first, index);
+                last = Math.Max(last, index);
+                book = page.BookMemoryService;
+            }
+
+            lock (_lock)
+            {
+                if (first == _currentFirst && last == _currentLast && ReferenceEquals(book, GetCurrentBook()))
                 {
-                    _queue.AddFirst(entry);
-                }
-                else
-                {
-                    _queue.AddLast(entry);
+                    return;
                 }
 
-                if (!_isWorkerRunning)
+                _currentFirst = first;
+                _currentLast = last;
+                _currentBook = book is null ? null : new WeakReference<BookMemoryService>(book);
+
+                // 今の上限の中に入れるものだけを、近い順に作り直す。
+                var deferred = _entries
+                    .Where(e => e.IsDeferred && !e.IsQueued && e.Bitmap.TryGetTarget(out _))
+                    .OrderBy(GetDistance)
+                    .Take(MaxEntries)
+                    .ToList();
+                foreach (var entry in deferred)
                 {
-                    _isWorkerRunning = true;
-                    System.Threading.Tasks.Task.Run(RunWorker);
+                    if (!ShouldUploadPrefetch(entry))
+                    {
+                        break;
+                    }
+
+                    entry.IsDeferred = false;
+                    Enqueue(entry, false);
                 }
             }
+        }
+
+        private BookMemoryService? GetCurrentBook()
+        {
+            return _currentBook is not null && _currentBook.TryGetTarget(out var book) ? book : null;
+        }
+
+        /// <summary>
+        /// 表示中のページからの距離。分からないものは最も遠いものとして扱う。
+        /// </summary>
+        private int GetDistance(Entry entry)
+        {
+            if (_currentFirst < 0 || entry.Page is null || !entry.Page.TryGetTarget(out var page) || !ReferenceEquals(page.BookMemoryService, GetCurrentBook()))
+            {
+                return int.MaxValue;
+            }
+
+            var index = page.Index;
+            if (index < _currentFirst)
+            {
+                return _currentFirst - index;
+            }
+
+            if (index > _currentLast)
+            {
+                return index - _currentLast;
+            }
+
+            return 0;
+        }
+
+        /// <summary>
+        /// 上限を超えたときに捨てる候補。表示中のページから最も遠いもの、同じ距離なら使った時期の古いもの。
+        /// </summary>
+        private Entry? FindEvictionCandidate()
+        {
+            Entry? candidate = null;
+            var candidateDistance = -1;
+            foreach (var entry in _entries)
+            {
+                if (entry.Texture is null || _pinned.Contains(entry.Texture) || _reserved.Contains(entry))
+                {
+                    continue;
+                }
+
+                var distance = GetDistance(entry);
+                if (candidate is null || distance > candidateDistance || (distance == candidateDistance && entry.LastUsed < candidate.LastUsed))
+                {
+                    candidate = entry;
+                    candidateDistance = distance;
+                }
+            }
+
+            return candidate;
+        }
+
+        /// <summary>
+        /// 先読みを今作るか。上限に達していて、残っているどのテクスチャよりも遠いページなら作らない。lock の中で呼ぶ。
+        /// </summary>
+        private bool ShouldUploadPrefetch(Entry entry)
+        {
+            var count = 0;
+            long bytes = 0;
+            foreach (var e in _entries)
+            {
+                if (e.Texture is not null)
+                {
+                    count++;
+                    bytes += e.Texture.Bytes;
+                }
+                else if (e.IsUploading)
+                {
+                    count++;
+                }
+            }
+
+            if (count < MaxEntries && bytes < MaxBytes)
+            {
+                return true;
+            }
+
+            var candidate = FindEvictionCandidate();
+            return candidate is not null && GetDistance(entry) < GetDistance(candidate);
         }
 
         /// <summary>
@@ -3015,11 +3224,13 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         }
 
         /// <summary>
-        /// 使われなくなった画像のテクスチャと、上限を超えた分を、使った時期の古いものから捨てる。UI スレッドで呼ぶ。
+        /// 使われなくなった画像のテクスチャと、上限を超えた分を、表示中のページから遠いものから捨てる。UI スレッドで呼ぶ。
         /// 描画の途中で捨てないよう、描画と同じ UI スレッドだけで捨てる。
         /// </summary>
-        public void Trim()
+        /// <returns>捨てたテクスチャがあれば true</returns>
+        public bool Trim()
         {
+            var evicted = false;
             lock (_lock)
             {
                 for (var i = _entries.Count - 1; i >= 0; i--)
@@ -3027,7 +3238,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                     var entry = _entries[i];
                     if (!entry.Bitmap.TryGetTarget(out _) && !entry.IsUploading && (entry.Texture is null || !_pinned.Contains(entry.Texture)))
                     {
-                        RemoveAt(i, "dead");
+                        evicted |= RemoveAt(i, "dead");
                     }
                 }
 
@@ -3040,17 +3251,66 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                         break;
                     }
 
-                    var oldest = _entries
-                        .Where(e => e.Texture is not null && !_pinned.Contains(e.Texture) && !_reserved.Contains(e))
-                        .OrderBy(e => e.LastUsed)
-                        .FirstOrDefault();
-                    if (oldest is null)
+                    var candidate = FindEvictionCandidate();
+                    if (candidate is null)
                     {
                         break;
                     }
 
-                    RemoveAt(_entries.IndexOf(oldest), "lru");
+                    // 画像が残っているあいだは、近くに戻ってきたときに作り直せるよう、後回しにしたものとして残す。
+                    evicted |= DisposeTexture(candidate, "far");
+                    candidate.IsDeferred = true;
+                    candidate.IsDemand = false;
                 }
+            }
+
+            return evicted;
+        }
+
+        private long _lastMemoryLogUsage;
+        private int _lastMemoryLogCount;
+
+        /// <summary>
+        /// テクスチャの合計と、このプロセスが GPU で使っている量（DXGI の QueryVideoMemoryInfo）をログに出す。数か量が変わったときだけ出す。
+        /// </summary>
+        public void WriteMemory(string reason)
+        {
+            ID3D11Device? device;
+            int count;
+            long bytes;
+            lock (_lock)
+            {
+                device = _device;
+                count = _entries.Count(e => e.Texture is not null);
+                bytes = _entries.Sum(e => e.Texture?.Bytes ?? 0);
+            }
+
+            if (device is null)
+            {
+                return;
+            }
+
+            try
+            {
+                using var dxgiDevice = device.QueryInterface<IDXGIDevice>();
+                using var adapter = dxgiDevice.GetAdapter();
+                using var adapter3 = adapter.QueryInterface<IDXGIAdapter3>();
+                var local = adapter3.QueryVideoMemoryInfo(0, MemorySegmentGroup.Local);
+                var nonLocal = adapter3.QueryVideoMemoryInfo(0, MemorySegmentGroup.NonLocal);
+                var usage = (long)local.CurrentUsage;
+                if (count == _lastMemoryLogCount && Math.Abs(usage - _lastMemoryLogUsage) < 8L * 1024 * 1024)
+                {
+                    return;
+                }
+
+                _lastMemoryLogCount = count;
+                _lastMemoryLogUsage = usage;
+                const long MB = 1024 * 1024;
+                HdrPerfLog.WriteTagged("HDRMEM", $"{reason} textures={count} texBytes={bytes / MB}MB local={usage / MB}MB nonLocal={(long)nonLocal.CurrentUsage / MB}MB budget={(long)local.Budget / MB}MB gcHeap={GC.GetTotalMemory(false) / MB}MB");
+            }
+            catch (Exception ex)
+            {
+                HdrPerfLog.WriteTagged("HDRMEM", $"query failed {ex.GetType().Name}: {ex.Message}");
             }
         }
 
@@ -3069,6 +3329,9 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 _queue.Clear();
                 _pinned.Clear();
                 _reserved.Clear();
+                _currentFirst = -1;
+                _currentLast = -1;
+                _currentBook = null;
             }
         }
 
@@ -3085,22 +3348,55 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             return null;
         }
 
-        private void RemoveAt(int index, string reason)
+        private bool DisposeTexture(Entry entry, string reason)
+        {
+            _reserved.Remove(entry);
+            if (entry.Texture is HdrViewTexture texture)
+            {
+                HdrPerfLog.WriteTagged("HDRTEX", $"evict reason={reason} label={entry.Label} page={entry.PageIndex} current={_currentFirst}-{_currentLast} size={texture.Width}x{texture.Height} entries={_entries.Count}");
+                texture.Dispose();
+                entry.Texture = null;
+                return true;
+            }
+
+            return false;
+        }
+
+        private bool RemoveAt(int index, string reason)
         {
             var entry = _entries[index];
             _entries.RemoveAt(index);
-            _reserved.Remove(entry);
             if (entry.IsQueued)
             {
                 _queue.Remove(entry);
             }
 
-            if (entry.Texture is HdrViewTexture texture)
+            return DisposeTexture(entry, reason);
+        }
+
+        /// <summary>
+        /// 次に作るものを待ち行列から取り出す。表示に必要なものを先に、先読みは表示中のページに近いものから。lock の中で呼ぶ。
+        /// </summary>
+        private Entry TakeNext()
+        {
+            var node = _queue.First!;
+            if (!node.Value.IsDemand)
             {
-                HdrPerfLog.WriteTagged("HDRTEX", $"evict reason={reason} label={entry.Label} size={texture.Width}x{texture.Height} entries={_entries.Count}");
-                texture.Dispose();
-                entry.Texture = null;
+                for (var n = node.Next; n is not null; n = n.Next)
+                {
+                    if (n.Value.IsDemand || GetDistance(n.Value) < GetDistance(node.Value))
+                    {
+                        node = n;
+                        if (n.Value.IsDemand)
+                        {
+                            break;
+                        }
+                    }
+                }
             }
+
+            _queue.Remove(node);
+            return node.Value;
         }
 
         private void RunWorker()
@@ -3119,11 +3415,17 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                         return;
                     }
 
-                    entry = _queue.First.Value;
-                    _queue.RemoveFirst();
+                    entry = TakeNext();
                     entry.IsQueued = false;
                     if (!entry.Bitmap.TryGetTarget(out bitmap) || _device is null || _isDeviceLost)
                     {
+                        continue;
+                    }
+
+                    if (!entry.IsDemand && !ShouldUploadPrefetch(entry))
+                    {
+                        entry.IsDeferred = true;
+                        HdrPerfLog.WriteTagged("HDRTEX", $"defer label={entry.Label} page={entry.PageIndex} current={_currentFirst}-{_currentLast}");
                         continue;
                     }
 
@@ -3180,7 +3482,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
                 if (texture is not null)
                 {
-                    HdrPerfLog.WriteTagged("HDRTEX", $"upload source={entry.Source} label={entry.Label} kind={texture.Kind} gain={texture.GainChannels} size={texture.Width}x{texture.Height} bytes={texture.Bytes / (1024 * 1024)}MB elapsed={HdrPerfLog.Since(start):0.0} sinceRequest={HdrPerfLog.Since(entry.RequestedAt):0.0}");
+                    HdrPerfLog.WriteTagged("HDRTEX", $"upload source={entry.Source} label={entry.Label} page={entry.PageIndex} kind={texture.Kind} gain={texture.GainChannels} size={texture.Width}x{texture.Height} bytes={texture.Bytes / (1024 * 1024)}MB elapsed={HdrPerfLog.Since(start):0.0} sinceRequest={HdrPerfLog.Since(entry.RequestedAt):0.0}");
                 }
 
                 if (deviceLost)

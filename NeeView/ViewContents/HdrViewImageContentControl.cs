@@ -19,6 +19,7 @@ namespace NeeView
     public class HdrViewImageContentControl : ImageContentControl
     {
         private readonly BitmapSource _bitmap;
+        private readonly Page _page;
         private readonly List<Transform> _watchedTransforms = new();
         private Rectangle? _rectangle;
         private Brush? _imageBrush;
@@ -33,11 +34,12 @@ namespace NeeView
             _bitmap = image;
             PayloadKey = payloadKey;
             PageName = pageName;
+            _page = source.Page;
             SourceRect = NormalizeSourceRect(CreateSourceRect(image, _viewbox), image.PixelWidth, image.PixelHeight);
             HasAlpha = image.HasAlpha() == true;
 
             // 先読みで作り始めていなければ、ここで作り始める。
-            HdrViewPresenter.Current?.RequestTexture(image, payloadKey, pageName);
+            HdrViewPresenter.Current?.RequestTexture(image, payloadKey, pageName, _page.Content);
 
             Loaded += (s, e) =>
             {
@@ -59,6 +61,11 @@ namespace NeeView
         public string? PayloadKey { get; }
 
         public string PageName { get; }
+
+        /// <summary>
+        /// このページ。テクスチャをどれから捨てるかを、表示中のページからの距離で決めるのに使う。
+        /// </summary>
+        public PageContent PageContent => _page.Content;
 
         /// <summary>
         /// 画像の中で表示する範囲。分割ページのときだけ値が入り、画像全体なら null。

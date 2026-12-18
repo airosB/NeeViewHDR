@@ -519,14 +519,23 @@ namespace NeeView
         {
             try
             {
-                // ゲインマップは元の大きさのまま持つ。Pixelの写真のように元の画像の4分の1の大きさのことがある。
+                // ゲインマップは、表示用の画像（width x height）より大きければ、その大きさに縮めてデコードする。
+                // 表示用の画像は表示の大きさに縮めてデコードされるので、それより細かいゲインマップは画面に出ず、メモリとテクスチャを使うだけになる。
+                // 表示用の画像より小さいとき（Pixelの写真のように元の画像の4分の1の大きさのことがある）は、元の大きさのまま持つ。
                 // GPUでは画像の中の位置で読むので、読むときになめらかに引き伸ばされる。
                 using var ms = new MemoryStream(gainMapBytes);
+                var decodeSize = GetGainMapDecodeSize(ms, width, height);
+                ms.Position = 0;
                 var bitmap = new BitmapImage();
                 bitmap.BeginInit();
                 bitmap.CacheOption = BitmapCacheOption.OnLoad;
                 bitmap.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
                 bitmap.StreamSource = ms;
+                if (decodeSize is var (decodeWidth, decodeHeight))
+                {
+                    bitmap.DecodePixelWidth = decodeWidth;
+                    bitmap.DecodePixelHeight = decodeHeight;
+                }
                 bitmap.EndInit();
                 bitmap.Freeze();
 
@@ -554,6 +563,35 @@ namespace NeeView
             {
                 return null;
             }
+        }
+
+        /// <summary>
+        /// ゲインマップを縮めてデコードするときの大きさ。縮めないときは null になる。
+        /// 縦横比が表示用の画像と違うとき（EXIFの回転で向きがそろっていないときなど）は、どう重ねるかが決まらないので縮めない。
+        /// </summary>
+        private static (int Width, int Height)? GetGainMapDecodeSize(Stream stream, int width, int height)
+        {
+            if (width <= 0 || height <= 0)
+            {
+                return null;
+            }
+
+            var frame = BitmapDecoder.Create(stream, BitmapCreateOptions.IgnoreColorProfile | BitmapCreateOptions.DelayCreation, BitmapCacheOption.None).Frames[0];
+            var gainWidth = frame.PixelWidth;
+            var gainHeight = frame.PixelHeight;
+            if (gainWidth <= width || gainHeight <= height)
+            {
+                return null;
+            }
+
+            var sourceAspect = (double)width / height;
+            var gainAspect = (double)gainWidth / gainHeight;
+            if (Math.Abs(sourceAspect - gainAspect) > 0.05 * sourceAspect)
+            {
+                return null;
+            }
+
+            return (width, height);
         }
     }
 }

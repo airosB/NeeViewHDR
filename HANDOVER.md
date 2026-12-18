@@ -10,6 +10,7 @@
 2. 現在の状態
    - HDR 表示は、表示エリア全体を覆う 1 つの子ウィンドウ `HdrViewPresenter` だけで描く（下の「いまの仕組み」）。
    - 実機で確認済み: ページ送りの黒と暗転の解消、先読みによるページ移動から Present まで 3〜7ms、広色域とゲインマップ、Windows の「SDR コンテンツの明るさ」への追従、表示エリアの別ウィンドウ化、モニターの移動、Windows の HDR の切り替え、DPI の変化、HDR でないモニターでの SDR の出力。
+   - VRAM の削減（2026-12-18）: HDR 表示で画像を送り続けると、プロセスの VRAM（専用）が 1〜2.4GB で揺れていたのを、800〜1000MB に収めた。あわせて先読みのテクスチャが当たるようになり、ページ移動から Present まで中央値 29ms → 3ms（120ms ごとのページ送り、R2R 版）。仕組みは下の「テクスチャ」。依頼者が実機で、見た目が変わらないこと、VRAM が低いまま一定なこと、ページ送りが速く安定したことを確認済み。
    - 起動の高速化（2026-12-17）: R2R 版で、起動から `StartupLog.Finish` まで 1684ms → 1093ms（作業前のコミット `c6fe59bf4` の版と交互に 15 回ずつ起動した中央値）。依頼者が体感と表示を確認済み。仕組みは下の「起動の高速化」。
    - HDR 表示の作業は、すべてコミット `0e9743751` までに入っている。コミットは依頼者が行うので、エージェントはコミットしない。git のインデックスも触らない。
 3. 守ること
@@ -39,6 +40,7 @@
      - `artifacts/bench-tools/ab.sh <名前> <回数>`: `artifacts/r2r-startup-a` と `artifacts/r2r-startup` を 1 回ずつ交互に起動する。依頼者の PC はほかのアプリで CPU の使用率が揺れ、続けて測ると ±100ms 以上ぶれるので、差が小さいときはこちらで 15 回ずつ測り、中央値で比べる。
      - `artifacts/bench-tools/agg.py <ログ> 1`: 1 回目（キャッシュが冷えている）を除いた区間ごとの中央値。`cmp.py <ログA> <ログB>`: 2 つのログで 12ms 以上違う区間。
      - `artifacts/baseline-src`: 作業前のコミット `c6fe59bf4` のソース。比べるときのビルド元。
+   - VRAM の計測（2026-12-18、`artifacts/vram-tools/`）: `run.sh <名前> none [-Scenario basic|fast|book] [-Steps n] [-IntervalMs n]` で、`artifacts/r2r-vram` の版を試料のフォルダーで起動し、キー操作でページを送りながら、プロセスと GPU 全体の VRAM（パフォーマンスカウンター）を記録する（`EXE_DIR=r2r-startup` で別の版）。ログは `Profile/bench/Log-<名前>.txt`。`lat.sh <ログ>` でページ移動から Present までの時間と `source=demand` の数。GUI を操作するので、依頼者が PC を使っていないときに行う。
 6. 実機確認
    - 手元では HDR の画面を見られないので、確認は依頼者に頼む。起動の仕方（実行ファイルのフォルダーで PowerShell から）:
      ```powershell
@@ -51,7 +53,8 @@
    - `HDROUT: ... frame present=<DWM が出した時刻> nits=[...]`: DWM が送った絵の、ウィンドウ中央の縦の線上の 5 点（上から 10%、30%、50%、70%、90%）の明るさ。変わったときだけ出る。ページ移動（`HDRPERF: ... move next=`）から `HDRVIEW: present` までに、値が下がった行が無いこと。黒なら 4 前後（NeeView の背景）、前の画像の SDR 版が見えたなら元の値の 2〜5 割になる。
    - `HDRVIEW: present gen= reason= items=[...] out= size= bg= texture= render= present= hr=`（`bg=` は表示エリアの背景の上の層の種類、`HdrViewBackgroundKind`）、`background image failed`、`hold ... pending=[...]`、`mode hidden|visible reason=`、`window hidden`、`covering on|off`、`hide wpf-ready`。
    - `HDRVIEW: swapchain created|resized`、`output colorspace= ... state=(...) hdr= mismatch=`、`output rechecked reason= out=前->後 paperWhite=前->後`、`display message`、`display state changed`、`window reparent`、`device lost`、`device recreated`。
-   - `HDRTEX: upload source=prefetch|demand ...`、`upload failed ... deviceLost=`、`evict reason=dead|lru`。
+   - `HDRTEX: upload source=prefetch|demand page= ...`、`upload failed ... deviceLost=`、`evict reason=dead|far page= current=`、`defer label= page= current=`（先読みを後回しにした）。`page=-1` はページが分からない（閉じたブックなど）。先読みが効いていれば、ページ送りで `source=demand` は出ない（Home や End などで先読みの外へ飛んだときだけ出る）。
+   - `HDRMEM: upload|release textures= texBytes= local= nonLocal= budget= gcHeap=`: テクスチャの数と合計、このプロセスが GPU で使っている量（DXGI の `QueryVideoMemoryInfo`。`local` がタスクマネージャーの専用 GPU メモリに当たる）。数が変わったか量が 8MB 以上変わったときだけ出る。2026-12-18 の時点では、`local` は `texBytes` より 400〜500MB 多い（スワップチェーン 3840x2105 の 2 枚で約 65MB、残りは WPF の描画やドライバーの分と思われるが、内訳は確かめていない）。増えていく分ではない。
    - `HDRWIN: settext handled`。ページ送りのあいだに `visible-removed` が出たら、タイトルの対策が効いていない。
    - `HDR: UltraHdr metadata ...`、`HDR: UltraHdr gain-map jpeg foundBy=...`、`HDR: Wide gamut source ...`（画像の読み込み）。
    - `tools/HdrDiag/Extract-HdrTimeline.ps1` で上のタグの行を抜き出せる。
@@ -82,13 +85,18 @@
 
 ### テクスチャ（`HdrViewTextureCache`）
 - 作業用のスレッド 1 本で作る。画像のデコードが終わった時点（`ImageViewSourceStrategy.LoadCoreAsync`）で先読みを頼み、ページ側を作ったときに表示用として頼む（先読みより先）。上限は 10 枚、768MB。画像は弱い参照で持つ。凍結されていない画像は作れないので、子ウィンドウを隠す（`upload-failed`）。
+- 上限を超えたら、表示中のページから遠いページのものから捨てる（`evict reason=far`）。ページは `PageContent` を弱い参照で持ち、番号は使うときに読む（並べ替えで変わるため）。ほかのブックのページと、ページの分からないもの（サムネイルなど）は最も遠い扱い。
+  - 理由: 以前は使った時期の古い順に捨てていた。先読みは表示中のページに近い順に届くので、古い順に捨てると次に見るページから捨ててしまう。依頼者の設定（先読みのページ数 `PreLoadSize` が 15）では、先読みしたテクスチャが表示の前にすべて捨てられ、ページ送りのたびに表示用として作り直していた（`upload source=demand` が毎回出ていた）。
+  - 上限に達しているときに、残っているどれよりも遠いページの先読みが届いたら、作らずに後回しにする（`defer`）。遠いから捨てたものも、画像が生きているあいだは後回しの印を付けて残す。表示中のページが変わったら（`SetCurrentPages`、`Pin` の直後に呼ぶ）、後回しにしたものを近い順に、上限に入る分だけ作り直す。
+- テクスチャを捨てたら、描画のパイプラインから画像を外して `Flush` する（`TrimTextures`、0.1ms ほど）。D3D11 は Release されたテクスチャのメモリを、GPU が使い終わったかを確かめてから返す（遅延破棄）。確かめるのは命令を GPU に送るときなので、ページ送りでしか描かないこの子ウィンドウでは、捨てた分が 1GB 以上たまり、ときどきまとめて返っていた（依頼者が見た「Home と End で VRAM が 1GB と 2GB に分かれる」はこのため。方向に意味は無く、どのタイミングでまとめて返ったかの違い）。
+  - `IDXGIDevice3.Trim` も足すと 50〜90MB ほど減るが、UI スレッドで中央値 2.4ms・最大 15ms かかり、テクスチャを作るのも遅くなる（17ms から 22ms）ので入れていない。
 - 作業用のスレッドは、デバイスの参照を 1 つ増やして使う（UI スレッドがデバイスを捨てても使い続けられるように）。
 - 表示中の絵のテクスチャ（`Pin`）と、次の絵に使う画像のテクスチャ（`Reserve`）は捨てない。上限を超えても、この 2 組は残す（パノラマで多くのページが見えているとき、作っては捨てるのをくり返して絵が止まったため）。
 - 子ウィンドウと重ならないページは、待つ対象にも描く対象にもしない（`CollectScene` の `IsInView`）。
 
 ### 色とゲインマップ
 - sRGB でない行列のプロファイル（ICC の `rXYZ` など、`curv` / `para` のトーンカーブ）が付いた画像は、WPF の変換を通さずにデコードし（`BitmapPictureSource.TryCreateWideGamutBitmap`、`HdrSourceColorProfile`）、GPU でトーンカーブと行列をかける。WPF に描く絵は `ColorConvertedBitmap`。WebP、LUT だけのプロファイル、RGB 以外、sRGB とほぼ同じプロファイルは対象外。
-- Ultra HDR: hdrgm の値を属性、要素、`rdf:Seq` の 3 通りで読み、チャンネルごとに持つ。ゲインマップは「自分の XMP に `hdrgm:GainMapMax` を持つ JPEG」か「目次の長さと同じ長さの JPEG」だけ（Camera Raw が SDR で書き出した画像に、元の目次と縮小版のプレビューが残っていることがあるため）。無ければ SDR。ゲインマップは元の大きさのまま送り、ベースの色空間のままかける（`pow(g, 1/gamma)`）。
+- Ultra HDR: hdrgm の値を属性、要素、`rdf:Seq` の 3 通りで読み、チャンネルごとに持つ。ゲインマップは「自分の XMP に `hdrgm:GainMapMax` を持つ JPEG」か「目次の長さと同じ長さの JPEG」だけ（Camera Raw が SDR で書き出した画像に、元の目次と縮小版のプレビューが残っていることがあるため）。無ければ SDR。ゲインマップは、表示用の画像より大きければ、デコードの時点で表示用の画像と同じ大きさに縮める（`UltraHdrImageProcessor.GetGainMapDecodeSize`。表示用の画像は表示の大きさに縮めてデコードされるので、それより細かいゲインマップは画面に出ない）。縦横比が違うとき（EXIF の回転など）と、表示用の画像より小さいとき（Pixel の 4 分の 1 など）は元の大きさのまま。試料（Lightroom の 12MP、ゲインマップも 12MP の 3 チャンネル）では、1 枚のテクスチャが 70MB から 44MB に、作る時間が 25ms から 17ms になり、ゲインマップのデコードは 150ms から 170ms ほどに増えた（別のスレッド）。ベースの色空間のままかける（`pow(g, 1/gamma)`）。
 - ゲインのかけ具合: 表示の余裕 = log2(モニターの最大の明るさ / SDR の白)、重み = (余裕 - `HDRCapacityMin`) / (`HDRCapacityMax` - `HDRCapacityMin`) を 0〜1 に収めたもの。SDR の出力では 0。
 - 出力の色空間は子ウィンドウのいるモニターで決める（`ApplyColorSpace`）。HDR かどうかと最大の明るさは、毎回新しい DXGI の factory で読む（`HdrDisplayEnvironment.TryGetOutputDescription`。スワップチェーンから辿れる出力は、デバイスを作ったときの factory の情報で、Windows で HDR を切り替えても古いまま）。SDR の白は、HDR の出力ではそのモニターの「SDR コンテンツの明るさ」（`TryGetMonitorDisplayState`）、SDR の出力では 80nits（1.0 がモニターの白）。
 - スワップチェーンの形式は、作るときのモニターが HDR なら R10G10B10A2、そうでなければ FP16。あとで設定やモニターが変わっても作り直さない（作り直すと絵が無くなる時間ができる）。R10G10B10A2 は HDR10 か G22（sRGB）、FP16 は HDR でも SDR でも scRGB（SDR のときはシェーダーが線形の値を書く、`_isSdrLinear`）。HDR でないモニターでも、子ウィンドウのまま SDR で出す（依頼者の決定。隠すと、モニターをまたぐたびに子ウィンドウの表示が変わり、黒や SDR の絵が挟まる原因になるため）。

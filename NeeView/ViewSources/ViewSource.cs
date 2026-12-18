@@ -151,6 +151,10 @@ namespace NeeView
                 if (_strategy is null)
                 {
                     _strategy = ViewSourceStrategyFactory.Create(_pageContent, data);
+                    if (_strategy is ImageViewSourceStrategy imageStrategy)
+                    {
+                        imageStrategy.PageContent = _pageContent;
+                    }
                 }
 
                 if (_strategy is not null)

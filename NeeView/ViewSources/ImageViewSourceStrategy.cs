@@ -14,6 +14,11 @@ namespace NeeView
         private readonly IPictureSource _pictureSource;
         private bool? _lastHdrRequested;
 
+        /// <summary>
+        /// このページ。HDR 表示のテクスチャの先読みで、表示中のページからの距離を決めるのに使う。ブックのページでないとき（サムネイルなど）は null。
+        /// </summary>
+        public PageContent? PageContent { get; set; }
+
 
         public ImageViewSourceStrategy(IPictureSource pictureSource)
         {
@@ -81,7 +86,7 @@ namespace NeeView
                 {
                     var entry = _pictureSource.ArchiveEntry;
                     var payloadKey = UltraHdrPayloadStore.CreateKey(entry.EntryFullName, bitmap.PixelWidth, bitmap.PixelHeight);
-                    HdrViewPresenter.RequestPrefetch(bitmap, payloadKey, entry.EntryLastName);
+                    HdrViewPresenter.RequestPrefetch(bitmap, payloadKey, entry.EntryLastName, PageContent);
                 }
 
                 return new DataSource(new ImageViewData(_picture.ImageSource), _picture.GetMemorySize(), null);
