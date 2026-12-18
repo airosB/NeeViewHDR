@@ -81,6 +81,20 @@ function Get-Version {
 	throw "Cannot get version."
 }
 
+# get HDR revision (NeeViewHdrRevision) from NeeView.props
+function Get-HdrRevision {
+	param ([string]$propsFile)
+
+	$node = Select-Xml -Path $propsFile -XPath "//NeeViewHdrRevision" | Select-Object -First 1
+	$revision = [String]$node.Node.InnerText
+
+	if ($revision -match '^\d+$') {
+		return [int]$revision
+	}
+
+	throw "Cannot get HDR revision."
+}
+
 # create display version (MajorVersion.MinorVersion) from raw version
 function Get-AppVersion {
 	param ([string]$version)
@@ -388,7 +402,7 @@ function New-AppVersionName {
 		return "$appVersion-Beta.${packageBetaVersion}"
 	}
 	else {
-		return $appVersion
+		return "$appVersion$hdrSuffix"
 	}
 }
 
@@ -990,12 +1004,17 @@ $version = Get-Version $versionProps
 $appVersion = Get-AppVersion $version
 $assemblyVersion = "$version.0"
 
-$appName = "${product}${appVersion}"
+# 安定版のときだけ、バージョンと同じく -hdr.N をファイル名やフォルダー名に付ける。
+# Alpha / Beta / Dev では VersionSuffix が -hdr.N の代わりになるので付けない
+$hdrRevision = Get-HdrRevision "$solutionDir\NeeView.props"
+$hdrSuffix = ($Target -in @("All", "Zip", "Installer", "Appx")) ? "-hdr.$hdrRevision" : ""
+
+$appName = "${product}${appVersion}${hdrSuffix}"
 
 $publishDir = "$appName-publish"
 $publishDir_fd = "$appName-publish-fd"
-$referenceDir = "$product$appVersion-reference"
-$referenceDir_fd = "$product$appVersion-reference-fd"
+$referenceDir = "$appName-reference"
+$referenceDir_fd = "$appName-reference-fd"
 
 $logFileName = "Log-$version.txt"
 
