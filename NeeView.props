@@ -12,7 +12,7 @@
     本家の番号が上がったら NeeViewHdrRevision を 1 に戻す。
   -->
   <PropertyGroup>
-    <NeeViewHdrRevision>1</NeeViewHdrRevision>
+    <NeeViewHdrRevision>2</NeeViewHdrRevision>
   </PropertyGroup>
 
   <!-- _Version.props が無い手元のビルドでも、本家の番号でビルドする -->

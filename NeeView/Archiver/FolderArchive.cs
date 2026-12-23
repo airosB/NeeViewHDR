@@ -162,7 +162,8 @@ namespace NeeView
         {
             Debug.Assert(entry.Archive == this);
             Debug.Assert(entry.EntityPath is not null);
-            return new FileStream(entry.EntityPath, FileMode.Open, FileAccess.Read);
+            // 読み込み中のページも削除できるよう、開いているあいだの削除を許可する
+            return FileIO.OpenReadShared(entry.EntityPath);
         }
 
         // ファイル出力

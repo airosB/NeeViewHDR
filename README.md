@@ -11,6 +11,7 @@
 > - An undo feature for images deleted within NeeView (a rough implementation that simply mimics pressing Ctrl+Z in File Explorer)
 > - Registered the above feature as an assignable command
 > - Faster app startup times
+> - Pressing the Delete key repeatedly no longer skips deletions (NeeView loses key presses while the Windows progress window is in front, so NeeViewHDR hides that window when deleting a single file)
 >
 > **Download:** [NeeViewHDR Releases](https://github.com/airosB/NeeViewHDR/releases)
 >

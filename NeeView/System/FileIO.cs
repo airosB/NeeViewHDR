@@ -721,7 +721,13 @@ namespace NeeView
         {
             using var scope = WorkingProgressWatcher.Current.Lock("Deleting files...");
 
-            var result = FileOperation.Delete(WindowTools.GetWindowHandle(), paths, Config.Current.System.IsRemoveWantNukeWarning);
+            // シェルの進行状況ウィンドウは、すぐに終わる削除でも開き、終わったあとも0.2秒ほど前面に残る。
+            // そのあいだのキー入力はそちらに渡ってしまい、Deleteキーの連打が間引かれる。
+            // ファイル1つの削除は一瞬で終わるので、進行状況は表示しない。
+            var pathList = paths.ToList();
+            var showProgress = pathList.Count != 1 || !File.Exists(pathList[0]);
+
+            var result = FileOperation.Delete(WindowTools.GetWindowHandle(), pathList, Config.Current.System.IsRemoveWantNukeWarning, showProgress);
         }
 
         public static void UndoDelete()

@@ -168,8 +168,10 @@ namespace NeeView.IO
         /// </summary>
         /// <param name="owner"></param>
         /// <param name="sourcePaths"></param>
+        /// <param name="wantNukeWarning">Warn when files cannot be moved to the recycle bin</param>
+        /// <param name="showProgress">Show the progress window. The window takes the keyboard focus while it is open</param>
         /// <returns>Execution results</returns>
-        public static FolderOperatonResult Delete(IntPtr owner, IEnumerable<string> sourcePaths, bool wantNukeWarning)
+        public static FolderOperatonResult Delete(IntPtr owner, IEnumerable<string> sourcePaths, bool wantNukeWarning, bool showProgress)
         {
             var fileOp = CreateFileOperation(owner);
 
@@ -177,6 +179,10 @@ namespace NeeView.IO
             if (wantNukeWarning)
             {
                 flags |= FILEOPERATION_FLAGS.FOF_WANTNUKEWARNING;
+            }
+            if (!showProgress)
+            {
+                flags |= FILEOPERATION_FLAGS.FOF_SILENT;
             }
 
             fileOp.SetOperationFlags(flags);
