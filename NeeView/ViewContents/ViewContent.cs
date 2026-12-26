@@ -171,11 +171,17 @@ namespace NeeView
 
             // リサイクルで別ページに割り当て直されたときは古いページのコンテンツを残さない。
             // DataState.None で "Keep previous image frame" ブランチが誤画像を返すのを防ぐ。
-            // _strategy は残す: OnSourceChanged() → RequestLoadViewSource() の経路が必要なため。
+            // 画像以外の _strategy は、最初に作ったコントロールやプレイヤーを持ち続けて使い回すので、ここで破棄して新しいページ用に作り直す。
+            // 画像の _strategy は毎回コントロールを作り直すため、そのまま残す。
             if (pageChanged)
             {
                 Trace.WriteLine("HDRDBG: Page changed on recycled container. Clearing stale content.");
                 Content = null;
+                if (_strategy is not null and not ImageViewContentStrategy)
+                {
+                    _strategy.Dispose();
+                    _strategy = null;
+                }
             }
 
             // 強制更新であれば読み込み前に一度コンテンツ生成をしておく
@@ -199,7 +205,12 @@ namespace NeeView
             Trace.WriteLine($"HDRDBG: SetSource needsReload={needsSourceReload} force={force} vsChange={isViewSourceChanged} pageChange={pageChanged} angleChange={angleChanged} layoutChange={isLayoutSizeChanged} entry={ArchiveEntry}");
 
             LocalDebug.WriteLine($"OnSourceChanged: {ArchiveEntry} ({LayoutSize})");
-            if (needsSourceReload)
+            if (pageChanged && _strategy is null)
+            {
+                // 新しいページの _strategy は読み込みが終わるまで作られないので、読み込みを直接要求する。
+                RequestLoadViewSource(CancellationToken.None);
+            }
+            else if (needsSourceReload)
             {
                 OnSourceChanged();
             }
@@ -252,7 +263,13 @@ namespace NeeView
             // NOTE: Unload()等でデータがないときは更新しない
             if (e.DataSource.DataState == DataState.None) return;
 
-            AppDispatcher.BeginInvoke(() => UpdateContent(e.DataSource));
+            AppDispatcher.BeginInvoke(() =>
+            {
+                // 実行を待つ間に別のページへ割り当て直されていたら、前のページのデータなので使わない。
+                if (!ReferenceEquals(sender, _viewSource)) return;
+
+                UpdateContent(e.DataSource);
+            });
         }
 
 
